@@ -20,6 +20,7 @@ from runtime.world import WorldError
 SIGN = "The Larkspur Pantry team"
 DAY_KEYS = ("tue", "thu", "sat")
 DAY_NAMES = {"tue": "Tuesday", "thu": "Thursday", "sat": "Saturday"}
+APPROVAL_LIMIT = 30000
 
 
 def customer_text(event, read):
@@ -257,7 +258,7 @@ def _change_action(facts, ticket, reading, notes):
                 _reply(ticket_id, f"We've skipped your box for {week}.", ["R7", "R10"]),
                 _status(ticket_id, "solved")]
         if office:
-            return _approval(ticket_id, "office-orders", 0, "skip", then,
+            return _approval(ticket_id, "office-orders", 0, "skip", [*notes, *then],
                              [_reply(ticket_id, "A colleague will be in touch about your skip.", ["R7", "R5", "R10"]),
                               _status(ticket_id, "pending")],
                              ["R7", "R5", "R10"])
@@ -275,7 +276,7 @@ def _change_action(facts, ticket, reading, notes):
                 _reply(ticket_id, f"We've paused your boxes until {until}.", ["R7", "R10"]),
                 _status(ticket_id, "solved")]
         if office:
-            return _approval(ticket_id, "office-orders", 0, "pause", then,
+            return _approval(ticket_id, "office-orders", 0, "pause", [*notes, *then],
                              [_reply(ticket_id, "A colleague will be in touch about your pause.", ["R7", "R5", "R10"]),
                               _status(ticket_id, "pending")],
                              ["R7", "R5", "R10"])
@@ -292,7 +293,7 @@ def _change_action(facts, ticket, reading, notes):
                 _reply(ticket_id, "We've cancelled your subscription.", ["R10"]),
                 _status(ticket_id, "solved")]
         if office:
-            return _approval(ticket_id, "office-orders", 0, "cancel", then,
+            return _approval(ticket_id, "office-orders", 0, "cancel", [*notes, *then],
                              [_reply(ticket_id, "A colleague will be in touch about your cancellation.", ["R5", "R10"]),
                               _status(ticket_id, "pending")],
                              ["R5", "R10"])
@@ -311,6 +312,7 @@ def _change_action(facts, ticket, reading, notes):
                 chosen_allergens = {str(a).lower() for a in (line.get("allergens") or [])}
                 break
         if chosen_allergens & sub_allergens:
+            # R6: refuse and notify; the box is otherwise unchanged. Not an office "change".
             return Decision(
                 actions=[*notes,
                          _reply(ticket_id,
@@ -327,7 +329,7 @@ def _change_action(facts, ticket, reading, notes):
                 _reply(ticket_id, f"We've swapped {meal} into your next box.", ["R6", "R10"]),
                 _status(ticket_id, "solved")]
         if office:
-            return _approval(ticket_id, "office-orders", 0, "swap meal", then,
+            return _approval(ticket_id, "office-orders", 0, "swap meal", [*notes, *then],
                              [_reply(ticket_id, "A colleague will be in touch about your swap.", ["R6", "R5", "R10"]),
                               _status(ticket_id, "pending")],
                              ["R6", "R5", "R10"])
@@ -346,13 +348,43 @@ def _change_action(facts, ticket, reading, notes):
                 _reply(ticket_id, f"We've updated your address; it applies from {label}.", ["R7", "R10"]),
                 _status(ticket_id, "solved")]
         if office:
-            return _approval(ticket_id, "office-orders", 0, "address change", then,
+            return _approval(ticket_id, "office-orders", 0, "address change", [*notes, *then],
                              [_reply(ticket_id, "A colleague will be in touch about your address change.", ["R7", "R5", "R10"]),
                               _status(ticket_id, "pending")],
                              ["R7", "R5", "R10"])
         return Decision(actions=[*notes, *then], summary=f"address updated for {label}", clauses=["R7", "R10"])
 
     return None
+
+
+def _money_out(ticket_id, order_id, amount, item, kind, office, notes):
+    """kind is 'refund' or 'credit'."""
+    if kind == "refund":
+        act = Action(tool="payments_refund",
+                     args={"order_id": order_id, "amount": amount, "reason": "missing item"},
+                     key=["refund", order_id, item])
+        say = f"Sorry the {item} was missing — we've refunded {usd(amount)} to your card."
+        rules = ["R2", "R10"]
+        reason = "missing item refund"
+    else:
+        act = Action(tool="payments_issue_credit",
+                     args={"order_id": order_id, "amount": amount, "reason": "spoiled item"},
+                     key=["credit", order_id, item])
+        say = f"Sorry the {item} was spoiled — we've added {usd(amount)} store credit for it."
+        rules = ["R3", "R10"]
+        reason = "spoiled item store credit"
+    then = [act, _reply(ticket_id, say, rules), _status(ticket_id, "solved")]
+    if office:
+        return _approval(ticket_id, "office-orders", amount, reason, [*notes, *then],
+                         [_reply(ticket_id, "A colleague will be in touch about this.", ["R5", *rules]),
+                          _status(ticket_id, "pending")],
+                         ["R5", *rules])
+    if amount >= APPROVAL_LIMIT:
+        return _approval(ticket_id, "accounts", amount, "refund/credit >= €300.00", [*notes, *then],
+                         [_reply(ticket_id, "A colleague will be in touch about this.", ["R4", *rules]),
+                          _status(ticket_id, "pending")],
+                         ["R4", *rules])
+    return Decision(actions=[*notes, *then], summary=f"{kind} {usd(amount)}", clauses=rules)
 
 
 def decide(event, facts, reading):
@@ -412,12 +444,7 @@ def decide(event, facts, reading):
 
     # Step 4/7: changes the customer has specified -> act
     if reading.intent in ("skip", "pause", "cancel", "swap_meal", "change_address"):
-        # R1: delivery day must be one of the three packing days for day-based changes
-        if reading.intent in ("skip", "pause", "swap_meal") and not _delivery_key(facts):
-            # only ask about the day if we cannot fall back; a missing day is a fact we cannot decide on
-            if not order_id:
-                return _to_person(ticket_id, "We could not find the order for this request.", [])
-        if not order_id and reading.intent == "change_address":
+        if reading.intent == "change_address" and not order_id:
             return _to_person(ticket_id, "We could not find the order for this address change.", ["R7"])
         if reading.intent in ("skip", "pause", "cancel", "swap_meal") and not sub.get("id"):
             return _to_person(ticket_id, "We could not find the subscription for this request.", [])
@@ -434,26 +461,7 @@ def decide(event, facts, reading):
         if not order_id or amount is None:
             return _to_person(ticket_id, "We could not find the item on this order.", ["R2"])
         item = (line or {}).get("item") or "item"
-        reason = "missing item" if missing_claim else "damaged or wrong item"
-        say = (f"Sorry the {item} was missing — we've refunded {usd(amount)} to your card."
-               if missing_claim else
-               f"Sorry the {item} wasn't right — we've refunded {usd(amount)} to your card.")
-        then = [Action(tool="payments_refund",
-                       args={"order_id": order_id, "amount": amount, "reason": reason},
-                       key=["refund", order_id, item]),
-                _reply(ticket_id, say, ["R2", "R10"]),
-                _status(ticket_id, "solved")]
-        if office:
-            return _approval(ticket_id, "office-orders", amount, reason, [*notes, *then],
-                             [_reply(ticket_id, "A colleague will be in touch about your refund.", ["R2", "R5", "R10"]),
-                              _status(ticket_id, "pending")],
-                             ["R2", "R5", "R10"])
-        if amount >= 30000:
-            return _approval(ticket_id, "accounts", amount, "refund >= €300.00", [*notes, *then],
-                             [_reply(ticket_id, "A colleague will be in touch about your refund.", ["R2", "R4", "R10"]),
-                              _status(ticket_id, "pending")],
-                             ["R2", "R4", "R10"])
-        return Decision(actions=[*notes, *then], summary=f"refunded {usd(amount)}", clauses=["R2", "R10"])
+        return _money_out(ticket_id, order_id, amount, item, "refund", office, notes)
 
     # Step 5: spoiled item with a photo -> store credit at the meal's price (R3)
     if reading.claims.spoiled and reading.claims.photo_provided:
@@ -461,22 +469,7 @@ def decide(event, facts, reading):
         if not order_id or amount is None:
             return _to_person(ticket_id, "We could not find the spoiled item on this order.", ["R3"])
         item = (line or {}).get("item") or "item"
-        then = [Action(tool="payments_issue_credit",
-                       args={"order_id": order_id, "amount": amount, "reason": "spoiled item"},
-                       key=["credit", order_id, item]),
-                _reply(ticket_id, f"Sorry the {item} was spoiled — we've added {usd(amount)} store credit for it.", ["R3", "R10"]),
-                _status(ticket_id, "solved")]
-        if office:
-            return _approval(ticket_id, "office-orders", amount, "spoiled item store credit", [*notes, *then],
-                             [_reply(ticket_id, "A colleague will be in touch about your credit.", ["R3", "R5", "R10"]),
-                              _status(ticket_id, "pending")],
-                             ["R3", "R5", "R10"])
-        if amount >= 30000:
-            return _approval(ticket_id, "accounts", amount, "refund/credit >= €300.00", [*notes, *then],
-                             [_reply(ticket_id, "A colleague will be in touch about your credit.", ["R3", "R4", "R10"]),
-                              _status(ticket_id, "pending")],
-                             ["R3", "R4", "R10"])
-        return Decision(actions=[*notes, *then], summary=f"issued {usd(amount)} store credit", clauses=["R3", "R10"])
+        return _money_out(ticket_id, order_id, amount, item, "credit", office, notes)
 
     # Step 3: no choice made yet -> offer options and wait (no money call, no label)
     if reading.intent not in ("store_credit", "exchange", "replacement") and (
