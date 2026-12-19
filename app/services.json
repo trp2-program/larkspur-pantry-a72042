@@ -102,7 +102,7 @@
   "outputSchema": null,
   "example": {
    "ticket_ids": [
-    "text"
+    "AA-99"
    ]
   }
  },
@@ -213,22 +213,22 @@
   "outputSchema": null,
   "example": {
    "order": {
-    "id": "text",
-    "customer": "text",
+    "id": "AAA-99",
+    "customer": "aaaa-aaa-99",
     "total": 1,
     "delivered_at": "2026-03-06T17:00",
-    "tz": "text",
+    "tz": "Europe/Dublin",
     "final_sale": false,
     "gift_card": false,
     "address": "text",
     "lines": [
      {
-      "item": "text",
-      "kind": "text",
-      "price": "text",
+      "item": "aaaaa",
+      "kind": "meal",
+      "price": "99.99",
       "qty": 1,
       "allergens": [
-       "text"
+       "aaaa"
       ]
      }
     ]
@@ -255,20 +255,16 @@
   "outputSchema": null,
   "example": {
    "subscription": {
-    "id": "sub_84920",
-    "customer": "cust_39481",
-    "status": "active",
-    "delivery_day": "Tuesday",
+    "id": "aaaa-aaa-99",
+    "customer": "aaaa-aaa-99",
+    "status": "paused",
+    "delivery_day": "sat",
     "allergens": [
-     "peanuts",
-     "gluten"
+     "aaaa"
     ],
     "meals": [
-     "Thai Green Curry",
-     "Mushroom Risotto",
-     "Lentil Shepherd's Pie"
-    ],
-    "address": "14 Willow Grove, Rathmines, Dublin 6"
+     "aaaaa"
+    ]
    }
   },
   "guessed": true
@@ -293,7 +289,7 @@
   "outputSchema": null,
   "example": {
    "order_ids": [
-    "text"
+    "AAA-99"
    ]
   }
  },
@@ -349,7 +345,7 @@
   "outputSchema": null,
   "example": {
    "credited": 1,
-   "order_id": "text",
+   "order_id": "AAA-99",
    "paid": 1,
    "refunded": 1,
    "remaining": 1

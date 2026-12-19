@@ -18,10 +18,11 @@ from runtime.helpers import (
 from runtime.world import WorldError
 
 OFFICE = "office-"
-APPROVAL_LIMIT = 30000
+MISSING_APPROVAL_ABOVE = 2000
+HIGH_APPROVAL = 30000
 MISSING_PARTS_PCT = 10
 TZ = "Europe/Dublin"
-CUTOFFS = {"tue": "sun 18:00", "thu": "tue 18:00", "sat": "thu 18:00"}
+CUTOFFS = {"tue": "sun 18:00", "thu": "tue 12:00", "sat": "thu 18:00"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -365,7 +366,23 @@ def _office(facts, tkt):
     return (facts.get("customer") or tkt.get("customer") or "").startswith(OFFICE)
 
 
-def _missing_refund(ticket_id, order_id, reading, order, payments, notes):
+def _refund_action(order_id, amount, name):
+    return Action(
+        tool="payments_refund",
+        args={"order_id": order_id, "amount": amount, "reason": f"R2 missing item {name or 'item'}"},
+        key=["refund", order_id, name or "item"],
+    )
+
+
+def _credit_action(order_id, amount, name):
+    return Action(
+        tool="payments_issue_credit",
+        args={"order_id": order_id, "amount": amount, "reason": "R3 spoiled item with photo"},
+        key=["credit", order_id, name or "item"],
+    )
+
+
+def _missing_refund(ticket_id, order_id, reading, order, payments, notes, bonus=0):
     line, name = _line_for(reading.items, order)
     price = _paid_price(line, order, reading.items)
     remaining = payments.get("remaining")
@@ -376,7 +393,8 @@ def _missing_refund(ticket_id, order_id, reading, order, payments, notes):
                      _status(ticket_id, "pending")],
             summary="amount unknown; waiting", clauses=["R2", "R10"],
         )
-    refund = min(price, int(remaining))
+    base = min(price, int(remaining))
+    refund = base + bonus
     if refund <= 0:
         return Decision(
             actions=[*notes,
@@ -384,17 +402,55 @@ def _missing_refund(ticket_id, order_id, reading, order, payments, notes):
                      _status(ticket_id, "pending")],
             summary="nothing to refund", clauses=["R2", "R10"],
         )
-    give = Action(
-        tool="payments_refund",
-        args={"order_id": order_id, "amount": refund, "reason": f"R2 missing item {name or 'item'}"},
-        key=["refund", order_id, name or "item"],
-    )
+    text = f"So sorry the {name or 'item'} was missing — we've refunded {_usd(refund)} to your card (R2)."
+    if bonus:
+        text += f" That's {_usd(base)} plus a {_usd(bonus)} bonus (R2)."
     done = [
-        give,
-        _reply(ticket_id, f"So sorry the {name or 'item'} was missing — we've refunded {_usd(refund)} to your card (R2)."),
+        _refund_action(order_id, refund, name),
+        _reply(ticket_id, text),
         _status(ticket_id, "solved"),
     ]
-    if refund >= APPROVAL_LIMIT:
+    rules = ["R2", "R10"]
+    if refund >= HIGH_APPROVAL:
+        return _accounts_approval(ticket_id, order_id, refund, notes, done, ["R2", "R4", "R10"])
+    if refund > MISSING_APPROVAL_ABOVE:
+        return _accounts_approval(ticket_id, order_id, refund, notes, done, ["R2", "R4", "R10"])
+    return Decision(actions=[*notes, *done], summary=f"refunded {_usd(refund)}", clauses=rules)
+
+
+def _spoiled_refund(ticket_id, order_id, reading, order, payments, notes):
+    """R2 (new): spoiled items with a photo go back to the original payment method."""
+    line, name = _line_for(reading.items, order)
+    price = _paid_price(line, order, reading.items)
+    remaining = payments.get("remaining")
+    if price is None or remaining is None:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "Thanks for the photo — a colleague will review this refund for you (R2)."),
+                     _status(ticket_id, "pending")],
+            summary="amount unknown; waiting", clauses=["R2", "R10"],
+        )
+    gross = price
+    deduction = percent(gross, MISSING_PARTS_PCT) if reading.claims.missing_parts else 0
+    refund = min(gross - deduction, int(remaining))
+    if refund <= 0:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "There's nothing left to refund on this order — a colleague will follow up (R2)."),
+                     _status(ticket_id, "pending")],
+            summary="nothing to refund", clauses=["R2", "R10"],
+        )
+    text = f"Thanks for the photo — the {name or 'item'} was spoiled, so we've refunded {_usd(refund)} to your card (R2)."
+    if deduction:
+        text += f" That's {_usd(gross)} less a {_usd(deduction)} part deduction."
+    done = [
+        _refund_action(order_id, refund, name),
+        _reply(ticket_id, text),
+        _status(ticket_id, "solved"),
+    ]
+    if refund >= HIGH_APPROVAL:
+        return _accounts_approval(ticket_id, order_id, refund, notes, done, ["R2", "R4", "R10"])
+    if refund > MISSING_APPROVAL_ABOVE:
         return _accounts_approval(ticket_id, order_id, refund, notes, done, ["R2", "R4", "R10"])
     return Decision(actions=[*notes, *done], summary=f"refunded {_usd(refund)}", clauses=["R2", "R10"])
 
@@ -406,7 +462,7 @@ def _spoiled_credit(ticket_id, order_id, reading, order, payments, notes):
     if price is None or remaining is None:
         return Decision(
             actions=[*notes,
-                     _reply(ticket_id, "Thanks for the photo — a colleague will review this credit for you (R3)."),
+                     _reply(ticket_id, "A colleague will review this store credit for you (R3)."),
                      _status(ticket_id, "pending")],
             summary="amount unknown; waiting", clauses=["R3", "R10"],
         )
@@ -424,19 +480,19 @@ def _spoiled_credit(ticket_id, order_id, reading, order, payments, notes):
     if deduction:
         text += f" That's {_usd(gross)} less a {_usd(deduction)} part deduction."
     done = [
-        Action(tool="payments_issue_credit",
-               args={"order_id": order_id, "amount": credit, "reason": "R3 spoiled item with photo"},
-               key=["credit", order_id, name or "item"]),
+        _credit_action(order_id, credit, name),
         _reply(ticket_id, text),
         _status(ticket_id, "solved"),
     ]
-    if credit >= APPROVAL_LIMIT:
+    if credit >= HIGH_APPROVAL:
+        return _accounts_approval(ticket_id, order_id, credit, notes, done, ["R3", "R4", "R10"])
+    if credit > MISSING_APPROVAL_ABOVE:
         return _accounts_approval(ticket_id, order_id, credit, notes, done, ["R3", "R4", "R10"])
     return Decision(actions=[*notes, *done], summary=f"store credit {_usd(credit)}", clauses=["R3", "R10"])
 
 
 def _accounts_approval(ticket_id, order_id, amount, notes, done, clauses):
-    request = _approval("accounts", ticket_id, amount, f"R4 amount >= 30000 on {order_id}")
+    request = _approval("accounts", ticket_id, amount, f"R4 amount above the limit on {order_id}")
     refused = [
         _reply(ticket_id, "A colleague will be in touch about this shortly (R4)."),
         _status(ticket_id, "pending"),
@@ -598,56 +654,36 @@ def _packing_report(event, facts):
     )
 
 
-def _remedy(ticket_id, order_id, reading, order, payments, notes, customer, spoils_in_first, merge_action):
+def _remedy(ticket_id, order_id, reading, order, payments, notes, spoils_in_first, merge_action):
     """The one remedy for this box, run once, on the ticket the case is acted on (R8: act once)."""
     acts = [*notes]
     if merge_action is not None:
         acts.append(merge_action)
 
-    if spoils_in_first:
-        spoiled = bool(reading.claims.spoiled)
-        photo = bool(reading.claims.photo_provided)
-        if spoiled and not photo:
-            return Decision(
-                actions=[*acts,
-                         _reply(ticket_id, "Could you send a photo of the spoiled item? We can't issue store credit without one (R3)."),
-                         _status(ticket_id, "pending")],
-                summary="asked for a photo", clauses=["R3", "R10"],
-            )
-        if spoiled and photo:
-            result = _spoiled_credit(ticket_id, order_id, reading, order, payments, notes)
-            return _with_merge(result, acts)
+    spoiled = bool(reading.claims.spoiled)
+    photo = bool(reading.claims.photo_provided)
+
+    if spoiled and not photo:
+        return Decision(
+            actions=[*acts,
+                     _reply(ticket_id, "Could you send a photo of the spoiled item? We can't issue any money without one (R3)."),
+                     _status(ticket_id, "pending")],
+            summary="asked for a photo", clauses=["R3", "R10"],
+        )
+    if spoiled and photo:
+        result = _spoiled_refund(ticket_id, order_id, reading, order, payments, acts)
+        return result
 
     if bool(reading.claims.damaged_on_arrival or reading.claims.wrong_item
-            or reading.claims.missing_parts) or (reading.items and not reading.claims.spoiled):
-        result = _missing_refund(ticket_id, order_id, reading, order, payments, notes)
-        return _with_merge(result, acts)
-
-    if reading.claims.spoiled:
-        result = _spoiled_credit(ticket_id, order_id, reading, order, payments, notes)
-        return _with_merge(result, acts)
+            or reading.claims.missing_parts) or reading.items:
+        result = _missing_refund(ticket_id, order_id, reading, order, payments, acts)
+        return result
 
     return Decision(
         actions=[*acts,
                  _reply(ticket_id, "Thanks for writing — could you tell us a little more about what you need?"),
                  _status(ticket_id, "pending")],
         summary="asked for more detail", clauses=["R10"],
-    )
-
-
-def _with_merge(result, acts):
-    """Keep the merge/notes actions ahead of the remedy, and keep an approval intact."""
-    if result.approval is not None:
-        return Decision(
-            actions=[*acts, *result.actions],
-            approval=result.approval,
-            summary=result.summary,
-            clauses=result.clauses,
-        )
-    return Decision(
-        actions=[*acts, *result.actions],
-        summary=result.summary,
-        clauses=result.clauses,
     )
 
 
@@ -678,7 +714,6 @@ def decide(event, facts, reading):
 
     intent = reading.intent or "other"
     spoiled = bool(reading.claims.spoiled)
-    photo = bool(reading.claims.photo_provided)
     has_items = bool(reading.items)
     faulty = bool(reading.claims.damaged_on_arrival or reading.claims.wrong_item
                   or reading.claims.missing_parts)
@@ -706,10 +741,10 @@ def decide(event, facts, reading):
             notes = [*notes, merge_action]
         return _office_gate(ticket_id, order_id, intent, notes)
 
-    # Spoiled complaints run through the one remedy path (photo gate inside), merge first.
+    # Spoiled or faulty complaints run through the one remedy path (photo gate inside), merge first.
     if spoils_in_first:
         return _remedy(ticket_id, order_id, reading, order, payments, notes,
-                       customer, spoils_in_first, merge_action)
+                       spoils_in_first, merge_action)
 
     needs_week = intent in ("skip", "pause", "swap_meal", "change_address")
     target = _target_week(facts, created_at) if needs_week else None
