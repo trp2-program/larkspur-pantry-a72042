@@ -1,0 +1,52 @@
+{
+ "intents": [
+  {
+   "name": "skip",
+   "when": "The customer wants to skip a box for a specific week."
+  },
+  {
+   "name": "pause",
+   "when": "The customer wants to pause their subscription until a specific week or for a duration."
+  },
+  {
+   "name": "cancel",
+   "when": "The customer wants to cancel their subscription."
+  },
+  {
+   "name": "change_address",
+   "when": "The customer wants to update or change their delivery address."
+  },
+  {
+   "name": "swap_meal",
+   "when": "The customer wants to swap a meal in their box."
+  }
+ ],
+ "claims": [
+  {
+   "name": "spoiled",
+   "when": "The customer states that an item or meal arrived spoiled or bad."
+  },
+  {
+   "name": "photo_provided",
+   "when": "The customer provides or attaches a photo of the spoiled item."
+  }
+ ],
+ "details": [
+  {
+   "name": "address",
+   "when": "The new delivery address provided by the customer."
+  },
+  {
+   "name": "meal",
+   "when": "The meal the customer chooses to swap in."
+  },
+  {
+   "name": "until_week",
+   "when": "The week or length of time (e.g. for three weeks) until which the customer wants to pause their subscription."
+  },
+  {
+   "name": "week",
+   "when": "The specific week or duration the customer wants to skip."
+  }
+ ]
+}
