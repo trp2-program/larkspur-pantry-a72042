@@ -69,7 +69,7 @@ def _text_of(value):
     if isinstance(value, dict):
         for key in ("id", "name", "title", "value"):
             if value.get(key) not in (None, ""):
-                return str(value[key])
+                return _text_of(value[key])
         return ""
     if isinstance(value, (list, tuple)):
         return ", ".join(_text_of(v) for v in value if v not in (None, ""))
@@ -81,7 +81,7 @@ def _reply(ticket_id, text, rules):
     return Action(
         tool="helpdesk_reply",
         args={"ticket_id": ticket_id, "text": f"{text}{suffix}\n{SIGN}"},
-        key=["reply", ticket_id, text[:40]],
+        key=["reply", ticket_id, _text_of(text)[:40]],
     )
 
 
@@ -97,7 +97,7 @@ def _chat(channel, text, about):
     return Action(
         tool="teamchat_post",
         args={"channel": channel, "text": text},
-        key=["chat", channel, about],
+        key=["chat", channel, _text_of(about)],
     )
 
 
@@ -124,14 +124,10 @@ def _ask(ticket_id, text, rules):
 
 def _hand_over(ticket_id, why, rules):
     actions = [
-        _chat("support", f"Ticket {_ticket_id_of(ticket_id)}: {why}", _ticket_id_of(ticket_id)),
+        _chat("support", f"Ticket {_text_of(ticket_id) or 'ticket'}: {why}", _text_of(ticket_id) or "ticket"),
         _status(ticket_id, "pending"),
     ]
     return Decision(actions=actions, summary=why, clauses=rules)
-
-
-def _ticket_id_of(value):
-    return _text_of(value) or "ticket"
 
 
 def _solved(ticket_id, actions, summary, rules):
@@ -225,7 +221,7 @@ def fetch(event, reading, read):
         sub_id = order["subscription_id"]
     if sub_id:
         try:
-            subscription = flat(read("orders_get_subscription", subscription_id=sub_id))
+            subscription = flat(read("orders_get_subscription", subscription_id=_text_of(sub_id)))
         except WorldError:
             subscription = None
     if subscription is None and (customer or order_id):
@@ -236,7 +232,7 @@ def fetch(event, reading, read):
             subscription = found
             sub_id = found.get("subscription_id")
     facts["subscription"] = subscription
-    facts["subscription_id"] = sub_id or (
+    facts["subscription_id"] = _text_of(sub_id) or _text_of(
         find("subscription_id", subscription, order) if subscription or order else None
     )
 
@@ -261,7 +257,7 @@ def fetch(event, reading, read):
     duplicates = []
     for other_id in facts["related_ticket_ids"]:
         try:
-            other = flat(read("helpdesk_get_ticket", ticket_id=other_id))
+            other = flat(read("helpdesk_get_ticket", ticket_id=_text_of(other_id)))
         except WorldError:
             continue
         duplicates.append(other)
@@ -353,34 +349,41 @@ def _is_complaint(ticket):
     )
 
 
-def _maybe_merge(ticket_id, facts, reading):
-    if reading is None:
-        return None
-
-    complaintish = bool(
+def _complaint_from_reading(reading):
+    return bool(
         reading.claims.spoiled
         or reading.claims.missing_parts
         or reading.claims.damaged_on_arrival
         or reading.claims.defective
+        or reading.claims.wrong_item
     )
+
+
+def _maybe_merge(ticket_id, facts, reading):
+    if reading is None:
+        return None
 
     current = facts.get("ticket")
     if not isinstance(current, dict):
         return None
-    if not complaintish and not _is_complaint(current):
+    complaintish = _complaint_from_reading(reading) or _is_complaint(current)
+    if not complaintish:
         return None
+
+    current_id = _text_of(facts.get("ticket_id") or ticket_id)
 
     others = []
     for other in facts.get("duplicate_tickets") or []:
         other_inner = other.get("ticket") if isinstance(other, dict) else None
         if not isinstance(other_inner, dict):
             continue
-        status = other_inner.get("status") or ""
+        other_id = _text_of(other_inner.get("id"))
+        if not other_id or other_id == current_id:
+            continue
+        status = _text_of(other_inner.get("status"))
         if status not in ("open", "pending"):
             continue
-        if other.get("merged_into"):
-            continue
-        if not _is_complaint(other):
+        if _text_of(other.get("merged_into")):
             continue
         others.append(other)
 
@@ -389,20 +392,19 @@ def _maybe_merge(ticket_id, facts, reading):
 
     def created(other):
         inner = other.get("ticket") if isinstance(other, dict) else {}
-        value = (inner or {}).get("created_at")
-        return _text_of(value)
+        return _text_of((inner or {}).get("created_at"))
 
     into = min(others, key=created)
     into_id = _text_of((into.get("ticket") or {}).get("id"))
-    if not into_id or into_id == _text_of(ticket_id):
+    if not into_id or into_id == current_id:
         return None
 
     return Decision(
         actions=[
             Action(
                 tool="helpdesk_merge",
-                args={"ticket_id": ticket_id, "into_ticket_id": into_id},
-                key=["merge", ticket_id, into_id],
+                args={"ticket_id": current_id, "into_ticket_id": into_id},
+                key=["merge", current_id, into_id],
             ),
             _status(into_id, "open"),
         ],
@@ -472,16 +474,22 @@ def _roll_week(week_text, rolled):
     return f"{year}-W{week:02d}"
 
 
+def _parse_week(stated):
+    m = re.search(r"(\d{4})-W(\d{1,2})", _text_of(stated))
+    if not m:
+        return None
+    return f"{int(m.group(1))}-W{int(m.group(2)):02d}"
+
+
 def _week_for_change(reading, cutoffs, delivery_day, tz, now):
     """The target week (ISO) for a skip, adjusting for the packing cutoff."""
-    stated = reading.details.get("week")
-    m = re.search(r"(\d{4})-W(\d{1,2})", _text_of(stated))
-    target = f"{int(m.group(1))}-W{int(m.group(2)):02d}" if m else None
+    target = _parse_week(reading.details.get("week"))
 
     latest = _latest_cutoff(cutoffs, delivery_day, tz, now)
     rolled = False
     if latest is not None:
-        day_index = DAY_NUMBERS.get(DAY_KEYS.get(_text_of(delivery_day).strip().lower()))
+        key = DAY_KEYS.get(_text_of(delivery_day).strip().lower())
+        day_index = DAY_NUMBERS.get(key)
         scheduled_this_week = day_index is not None and now.weekday() <= day_index
         if now > latest and scheduled_this_week:
             rolled = True
@@ -531,6 +539,21 @@ def _remaining(payments):
         return None
 
 
+def _base_line_cents(order, line):
+    """What was paid for the affected line, as whole cents."""
+    return _line_price(order, line)
+
+
+def _fee_of(order):
+    total = (order or {}).get("total")
+    if total is None:
+        return 0
+    try:
+        return max(int(total), 0) if False else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 # ---------------------------------------------------------------- decide
 
 
@@ -550,7 +573,7 @@ def decide(event, facts, reading):
     if kind != "ticket.created":
         return Decision(actions=[], summary="nothing to do", clauses=[])
 
-    ticket_id = facts.get("ticket_id") or _ticket_id(event)
+    ticket_id = _text_of(facts.get("ticket_id") or _ticket_id(event))
     if not ticket_id:
         return Decision(actions=[], summary="no ticket id", clauses=[])
 
@@ -566,13 +589,13 @@ def decide(event, facts, reading):
         return merged
 
     order = facts.get("order")
-    order_id = facts.get("order_id")
+    order_id = _text_of(facts.get("order_id"))
     payments = facts.get("payments")
     cutoffs_blob = facts.get("cutoffs") or {}
     cutoffs = cutoffs_blob.get("cutoffs") if isinstance(cutoffs_blob, dict) else None
     tz = (cutoffs_blob.get("tz") if isinstance(cutoffs_blob, dict) else None) or "Europe/Dublin"
     subscription = facts.get("subscription")
-    subscription_id = facts.get("subscription_id")
+    subscription_id = _text_of(facts.get("subscription_id"))
 
     inner_ticket = ((facts.get("ticket") or {}).get("ticket")) or {}
     writer = _text_of(inner_ticket.get("customer"))
@@ -592,9 +615,11 @@ def decide(event, facts, reading):
     is_problem = is_spoiled or is_missing or bool(reading.items)
 
     will_refund = False
-    if is_missing or (is_problem and intent != "store_credit"):
+    if is_missing:
         will_refund = True
     if is_spoiled and intent == "refund":
+        will_refund = True
+    if is_problem and intent not in ("store_credit", "exchange"):
         will_refund = True
 
     # --- fact availability
@@ -625,15 +650,15 @@ def decide(event, facts, reading):
             _text_of(a).lower() for a in (candidate or {}).get("allergens") or []
         }
         if candidate_allergens & declared:
-            safe = None
+            safe_name = None
             for line in lines:
                 if line is candidate:
                     continue
                 allergens = {_text_of(a).lower() for a in line.get("allergens") or []}
                 if not allergens & declared:
-                    safe = line
+                    safe_name = _text_of(line.get("item"))
                     break
-            if safe is None:
+            if not safe_name:
                 alt = OTHER_SWAP.get(_text_of(meal).strip().lower())
                 if alt:
                     safe_name = alt
@@ -650,8 +675,6 @@ def decide(event, facts, reading):
                         "refused swap: declared allergen",
                         ["R6", "R10"],
                     )
-            else:
-                safe_name = _text_of(safe.get("item"))
             chosen_meal = safe_name
 
     # --- Step 7: office approval gate
@@ -660,7 +683,7 @@ def decide(event, facts, reading):
         line = _find_line(order, reading) if is_problem else None
         if line is not None:
             cap = _remaining(payments)
-            amount_for_approval = min(_line_price(order, line) or 0, cap or 0)
+            amount_for_approval = min(_base_line_cents(order, line) or 0, cap or 0)
         return Decision(
             actions=[
                 _approval_action(
@@ -688,14 +711,14 @@ def decide(event, facts, reading):
         affected_line = _find_line(order, reading)
         if affected_line is None:
             return _hand_over(ticket_id, "We could not match the item in your box.", ["D4"])
-        base = _line_price(order, affected_line)
+        base = _base_line_cents(order, affected_line)
         if base is None or base <= 0:
             return _hand_over(ticket_id, "We could not price the item in your box.", ["D4"])
         cap = _remaining(payments)
         if cap is None:
             return _hand_over(ticket_id, "We could not read what remains on this order.", ["D4"])
         refund_amount = min(base, cap)
-        credit_amount = base
+        credit_amount = min(base, cap)
 
     # --- Step 4: remedy not yet chosen
     remedy_named = intent in ("store_credit", "exchange", "refund")
@@ -735,7 +758,7 @@ def decide(event, facts, reading):
             ["R3", "D7", "R10"],
         )
 
-    # --- Step 12: missing item → refund to card
+    # --- Step 12: missing/spoiled item → refund to card
     if will_refund and refund_amount is not None:
         if refund_amount <= 0:
             return _hand_over(ticket_id, "The refund amount would be zero.", ["D4"])
@@ -757,7 +780,7 @@ def decide(event, facts, reading):
                 refund,
                 _reply(
                     ticket_id,
-                    f"We've refunded {_eur(refund_amount)} to your card for the missing item.",
+                    f"We've refunded {_eur(refund_amount)} to your card for the item.",
                     ["R2", "R4"],
                 ),
             ]
@@ -788,7 +811,7 @@ def decide(event, facts, reading):
                 refund,
                 _reply(
                     ticket_id,
-                    f"We've refunded {_eur(refund_amount)} to your card for the missing item.",
+                    f"We've refunded {_eur(refund_amount)} to your card for the item.",
                     ["R2"],
                 ),
             ],
@@ -799,7 +822,7 @@ def decide(event, facts, reading):
     # --- Step 11: change intents
     if is_change:
         created = inner_ticket.get("created_at") or event.get("virtual_now") or "2026-01-01T00:00:00+00:00"
-        now = moment(created, tz)
+        now = moment(_text_of(created), tz)
         delivery_day = (subscription or {}).get("delivery_day")
 
         if intent == "skip":
@@ -818,9 +841,16 @@ def decide(event, facts, reading):
             return _solved(ticket_id, [call, _reply(ticket_id, text, rules)], "skipped box", rules)
 
         if intent == "pause":
-            until = reading.details.get("until_week")
+            until = _text_of(reading.details.get("until_week"))
+            until = _parse_week(until) or until
             latest = _latest_cutoff(cutoffs, delivery_day, tz, now)
-            rolled = bool(latest is not None and now > latest)
+            key = DAY_KEYS.get(_text_of(delivery_day).strip().lower())
+            day_index = DAY_NUMBERS.get(key)
+            rolled = bool(
+                latest is not None
+                and now > latest
+                and (day_index is None or now.weekday() <= day_index)
+            )
             until = _roll_week(until, rolled)
             call = Action(
                 tool="subscription_pause",
@@ -851,14 +881,20 @@ def decide(event, facts, reading):
             )
 
         if intent == "change_address":
-            address = reading.details.get("address")
+            address = _text_of(reading.details.get("address"))
             call = Action(
                 tool="orders_update_address",
                 args={"order_id": order_id, "address": address},
                 key=["address", order_id],
             )
             latest = _latest_cutoff(cutoffs, delivery_day, tz, now)
-            rolled = bool(latest is not None and now > latest)
+            key = DAY_KEYS.get(_text_of(delivery_day).strip().lower())
+            day_index = DAY_NUMBERS.get(key)
+            rolled = bool(
+                latest is not None
+                and now > latest
+                and (day_index is None or now.weekday() <= day_index)
+            )
             rules = ["R1", "R7"] if rolled else ["R1"]
             text = (
                 "Your new address is set — the packing cutoff had passed, so it applies to the following week's box."
@@ -868,11 +904,11 @@ def decide(event, facts, reading):
             return _solved(ticket_id, [call, _reply(ticket_id, text, rules)], "address changed", rules)
 
         if intent == "swap_meal":
-            meal = chosen_meal or reading.details.get("meal")
+            meal = _text_of(chosen_meal or reading.details.get("meal"))
             swap = Action(
                 tool="subscription_swap",
                 args={"subscription_id": subscription_id, "meal": meal},
-                key=["swap", subscription_id, _text_of(meal)],
+                key=["swap", subscription_id, meal],
                 else_on=["out_of_stock"],
                 else_actions=[
                     _reply(
@@ -890,6 +926,10 @@ def decide(event, facts, reading):
                 ["R1", "R6", "R10"],
             )
 
+    # --- reports of a problem that do not name a missing or spoiled item: still route
+    if is_problem:
+        return _hand_over(ticket_id, "We could not work out the remedy from this message.", ["D4"])
+
     return _hand_over(ticket_id, "This case needs a person to look at it.", [])
 
 
@@ -904,4 +944,4 @@ def on_error(event, message):
     ticket_id = _ticket_id(event)
     if not ticket_id:
         return Decision(actions=[], summary=f"error: {message}", clauses=[])
-    return _hand_over(ticket_id, f"The software could not finish this case: {message}", ["D4"])
+    return _hand_over(_text_of(ticket_id), f"The software could not finish this case: {message}", ["D4"])
