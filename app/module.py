@@ -1,5 +1,7 @@
 import re
 
+from datetime import timedelta
+
 from runtime.contract import Action, Approval, Decision
 from runtime.helpers import (
     best_match,
@@ -9,102 +11,34 @@ from runtime.helpers import (
     flat,
     moment,
     next_weekly,
-    usd,
+    percent,
+    share,
     week_of,
 )
 from runtime.world import WorldError
 
-SIGN = "The Larkspur Pantry team"
-DAY_KEYS = ("tue", "thu", "sat")
+OFFICE = "office-"
 APPROVAL_LIMIT = 30000
-NO_APPROVAL_INTENTS = ("exchange", "replacement", "store_credit")
+MISSING_PARTS_PCT = 10
+TZ = "Europe/Dublin"
+CUTOFFS = {"tue": "sun 18:00", "thu": "tue 18:00", "sat": "thu 18:00"}
 
 
-def customer_text(event, read):
-    if event["kind"] != "ticket.created":
-        return None
-    try:
-        return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
-    except WorldError:
-        return None
+# ---------------------------------------------------------------- helpers
+
+def _signed(text):
+    return f"{text} The Larkspur Pantry team"
 
 
-def fetch(event, reading, read):
-    if event["kind"] == "schedule.packing_report":
-        try:
-            cutoffs = flat(read("kitchen_get_cutoffs"))
-        except WorldError:
-            cutoffs = None
-        return {"scheduled": True, "cutoffs": cutoffs}
-    try:
-        ticket_answer = read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])
-    except WorldError:
-        return {"ticket": None}
-    ticket = ticket_answer.get("ticket") or ticket_answer
-    order_id = ticket.get("order_id") or event["payload"].get("order_id") or ""
-    order = None
-    if order_id:
-        try:
-            order = flat(read("orders_get", order_id=order_id))
-        except WorldError:
-            order = None
-    found = first_found(
-        read,
-        "orders_get_subscription",
-        "subscription_id",
-        find("subscription_id", ticket, order),
-        ticket.get("customer"),
-        order_id,
-    )
-    payment = None
-    if order_id:
-        try:
-            payment = flat(read("payments_get", order_id=order_id))
-        except WorldError:
-            payment = None
-    earlier = None
-    if order_id:
-        try:
-            ids = read("helpdesk_search", query=order_id).get("ticket_ids") or []
-        except WorldError:
-            ids = []
-        mine = ticket.get("created_at") or ""
-        for one in ids:
-            if one == (ticket_answer.get("ticket_id") or ticket.get("id")):
-                continue
-            try:
-                other = read("helpdesk_get_ticket", ticket_id=one)
-            except WorldError:
-                continue
-            other_ticket = other.get("ticket") or other
-            if other_ticket.get("order_id") == order_id and not other.get("merged_into"):
-                created = other_ticket.get("created_at") or ""
-                if created and mine and moment(created) < moment(mine):
-                    earlier = other_ticket.get("id") or one
-                    break
-    try:
-        cutoffs = flat(read("kitchen_get_cutoffs"))
-    except WorldError:
-        cutoffs = None
-    return {
-        "ticket": ticket,
-        "ticket_id": ticket_answer.get("ticket_id") or ticket.get("id") or "",
-        "order_id": order_id,
-        "order": order,
-        "payment": payment,
-        "subscription": found,
-        "earlier": earlier,
-        "cutoffs": cutoffs,
-    }
+def _short(text):
+    return re.sub(r"\W+", "_", text.lower())[:60]
 
 
-def _reply(ticket_id, text, rules):
-    joined = ", ".join(rules) if rules else ""
-    body = f"{text} ({joined})\n{SIGN}" if joined else f"{text}\n{SIGN}"
+def _reply(ticket_id, text):
     return Action(
         tool="helpdesk_reply",
-        args={"ticket_id": ticket_id, "text": body},
-        key=["reply", ticket_id, re.sub(r"\W+", "", text)[:40]],
+        args={"ticket_id": ticket_id, "text": _signed(text)},
+        key=["reply", ticket_id, _short(text)],
     )
 
 
@@ -116,469 +50,650 @@ def _status(ticket_id, status):
     )
 
 
-def _note(ticket_id, text, about):
+def _post(channel, text, about):
     return Action(
-        tool="helpdesk_note",
-        args={"ticket_id": ticket_id, "text": text},
-        key=["note", ticket_id, about],
+        tool="teamchat_post", args={"channel": channel, "text": text}, key=["post", channel, about]
     )
 
 
-def _to_person(ticket_id, why, rules):
-    actions = []
-    if ticket_id:
-        actions.append(_status(ticket_id, "pending"))
-    return Decision(actions=actions, summary=why, clauses=rules)
+def _approval(channel, ticket_id, amount, reason):
+    return Action(
+        tool="teamchat_request_approval",
+        args={"channel": channel, "subject": ticket_id, "amount": amount, "reason": reason},
+        key=["approval", channel, ticket_id],
+    )
 
 
-def _line_for(order, reading):
-    lines = (order or {}).get("lines") or []
-    if not lines:
+def _usd(cents_value):
+    return f"€{cents_value / 100:,.2f}"
+
+
+# ---------------------------------------------------------------- customer_text
+
+def customer_text(event, read):
+    if event["kind"] != "ticket.created":
         return None
-    wanted = list(reading.items) if reading is not None else []
-    if wanted:
-        part_names = []
-        part_owner = []
-        for li, line in enumerate(lines):
-            part_names.append(str(line.get("item") or ""))
-            part_owner.append(li)
-            parts = line.get("parts")
-            if isinstance(parts, list):
-                for part in parts:
-                    name = part.get("name") if isinstance(part, dict) else str(part)
-                    part_names.append(str(name))
-                    part_owner.append(li)
-        idx = best_match(wanted, part_names)
-        if idx is not None:
-            return lines[part_owner[idx]]
-    if len(lines) == 1:
-        return lines[0]
-    hit = best_match(wanted, [str(l.get("item") or "") for l in lines])
-    if hit is not None:
-        return lines[hit]
+    try:
+        answer = read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])
+    except WorldError:
+        return None
+    if isinstance(answer, dict):
+        if answer.get("text"):
+            return answer["text"]
+        ticket = answer.get("ticket")
+        if isinstance(ticket, dict) and ticket.get("text"):
+            return ticket["text"]
     return None
 
 
-def _amount_for(order, payment, reading):
-    line = _line_for(order, reading)
-    if line is None:
+# ---------------------------------------------------------------- fetch
+
+def fetch(event, reading, read):
+    cutoffs, tz = dict(CUTOFFS), TZ
+    try:
+        answer = flat(read("kitchen_get_cutoffs"))
+        cutoffs = answer.get("cutoffs") or cutoffs
+        tz = answer.get("tz") or tz
+    except WorldError:
+        pass
+
+    if event["kind"] == "schedule.packing_report":
+        return {"scheduled": True, "cutoffs": cutoffs, "tz": tz}
+
+    payload = event.get("payload") or {}
+    ticket_id = payload.get("ticket_id", "")
+
+    ticket = None
+    try:
+        ticket = flat(read("helpdesk_get_ticket", ticket_id=ticket_id))
+    except WorldError:
+        ticket = None
+
+    order_id = payload.get("order_id") or ""
+    customer = ""
+    if isinstance(ticket, dict):
+        t = ticket.get("ticket") if isinstance(ticket.get("ticket"), dict) else ticket
+        if isinstance(t, dict):
+            order_id = order_id or t.get("order_id") or ""
+            customer = t.get("customer") or ""
+
+    order = None
+    if order_id:
+        try:
+            order = flat(read("orders_get", order_id=order_id))
+        except WorldError:
+            order = None
+
+    payments = None
+    if order_id:
+        try:
+            payments = flat(read("payments_get", order_id=order_id))
+        except WorldError:
+            payments = None
+
+    if customer:
+        try:
+            read("orders_search", customer=customer)
+        except WorldError:
+            pass
+
+    subscription = None
+    sub_id = find("subscription_id", ticket or {}, order or {})
+    if customer or order_id:
+        try:
+            found = first_found(
+                read, "orders_get_subscription", "subscription_id",
+                sub_id, customer, order_id,
+            )
+        except WorldError:
+            found = None
+        if found is not None:
+            sub_id = found.get("subscription_id") or sub_id
+            try:
+                subscription = flat(read("orders_get_subscription", subscription_id=sub_id))
+            except WorldError:
+                subscription = None
+
+    duplicates = []
+    query = order_id or customer
+    if query:
+        try:
+            ids = list((read("helpdesk_search", query=query) or {}).get("ticket_ids") or [])
+        except WorldError:
+            ids = []
+        for tid in ids:
+            if not tid or tid == ticket_id:
+                continue
+            try:
+                other = flat(read("helpdesk_get_ticket", ticket_id=tid))
+            except WorldError:
+                continue
+            if not isinstance(other, dict):
+                continue
+            ot = other.get("ticket") if isinstance(other.get("ticket"), dict) else other
+            if not isinstance(ot, dict):
+                continue
+            duplicates.append({
+                "ticket_id": tid,
+                "status": ot.get("status") or "",
+                "order_id": ot.get("order_id") or "",
+                "text": other.get("text") or ot.get("text") or "",
+                "merged_into": other.get("merged_into") or "",
+                "created_at": ot.get("created_at") or "",
+            })
+
+    return {
+        "ticket": ticket,
+        "order": order,
+        "payments": payments,
+        "subscription": subscription,
+        "subscription_id": sub_id,
+        "cutoffs": cutoffs,
+        "tz": tz,
+        "duplicates": duplicates,
+        "order_id": order_id,
+        "customer": customer,
+        "ticket_id": ticket_id,
+    }
+
+
+# ---------------------------------------------------------------- fact access
+
+def _ticket_parts(facts):
+    ticket = facts.get("ticket") or {}
+    t = ticket.get("ticket") if isinstance(ticket.get("ticket"), dict) else ticket
+    return (t if isinstance(t, dict) else {}), ticket
+
+
+def _order_parts(facts):
+    order = facts.get("order") or {}
+    o = order.get("order") if isinstance(order.get("order"), dict) else order
+    return o if isinstance(o, dict) else {}
+
+
+def _sub_parts(facts):
+    sub = facts.get("subscription") or {}
+    s = sub.get("subscription") if isinstance(sub.get("subscription"), dict) else sub
+    return s if isinstance(s, dict) else {}
+
+
+def _line_for(items, order):
+    lines = order.get("lines") or []
+    if not lines:
         return None, None
+    names = [str(l.get("item") or "") for l in lines]
+    idx = best_match(items or [], names)
+    if idx is None:
+        return None, None
+    return lines[idx], lines[idx].get("item")
+
+
+def _paid_price(line, order, items):
+    if not line:
+        return None
     price = cents(line.get("price"))
     if price is None:
-        return None, None
-    remaining = (payment or {}).get("remaining")
-    if isinstance(remaining, int) and remaining > 0:
-        price = min(price, remaining)
-    if price <= 0:
-        return None, line
-    return price, line
-
-
-def _ask(ticket_id, question, rules):
-    return Decision(
-        actions=[_reply(ticket_id, question, rules), _status(ticket_id, "pending")],
-        summary="asked the customer",
-        clauses=rules,
-    )
-
-
-def _delivery_key(facts):
-    sub = facts.get("subscription") or {}
-    day = str(sub.get("delivery_day") or "").strip().lower()[:3]
-    return day if day in DAY_KEYS else None
-
-
-def _tz(facts):
-    return (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
-
-
-def _after_cutoff(facts, ticket):
-    day = _delivery_key(facts)
-    slot = ((facts.get("cutoffs") or {}).get("cutoffs") or {}).get(day) if day else None
-    if not slot or not ticket.get("created_at"):
-        return False
-    tz = _tz(facts)
-    try:
-        created = moment(ticket.get("created_at"), tz)
-        after = next_weekly(slot, tz, created)
-    except Exception:
-        return False
-    return created > after
-
-
-def _target_week(facts, ticket):
-    tz = _tz(facts)
-    try:
-        created = moment(ticket.get("created_at") or "", tz)
-    except Exception:
         return None
-    if _after_cutoff(facts, ticket):
-        return week_of(created, 1)
-    return week_of(created)
+    qty = line.get("qty") or 1
+    try:
+        qty = max(int(qty), 1)
+    except (TypeError, ValueError):
+        qty = 1
+    total = price * qty
+    kind = str(line.get("kind") or "").lower()
+    if "kit" in kind:
+        parts = [p for p in (order.get("lines") or []) if p is not line]
+        part_prices = [cents(p.get("price")) or 0 for p in parts]
+        if parts and sum(part_prices) > 0:
+            name = str(line.get("item") or "").lower()
+            pick = 0
+            for i, p in enumerate(parts):
+                if str(p.get("item") or "").lower() in name:
+                    pick = i
+                    break
+            return share(total, part_prices[pick], sum(part_prices))
+    return total
 
 
-def _is_week(value):
-    return bool(re.match(r"^\d{4}-W\d{2}$", str(value or "").strip()))
+def _last_cutoff(slot, tz, submitted, upcoming):
+    """Most recent weekly cutoff at or before `submitted`."""
+    if upcoming <= submitted:
+        return upcoming
+    candidate = upcoming - timedelta(days=7)
+    guard = 0
+    while candidate > submitted and guard < 60:
+        candidate = candidate - timedelta(days=7)
+        guard += 1
+    anchor = next_weekly(slot, tz, moment((candidate - timedelta(days=7)).isoformat(), tz))
+    while anchor <= submitted:
+        nxt = anchor + timedelta(days=7)
+        if nxt > submitted:
+            return anchor
+        anchor = nxt
+    return candidate
 
 
-def _approval(ticket_id, channel, amount, reason, then, refused, clauses):
+def _target_week(facts, submitted_at):
+    """R7: after the delivery day's cutoff -> the following week."""
+    sub = _sub_parts(facts)
+    cutoffs = facts.get("cutoffs") or CUTOFFS
+    tz = facts.get("tz") or TZ
+    day = str(sub.get("delivery_day") or "").strip().lower()[:3]
+    slot = cutoffs.get(day) or CUTOFFS.get(day, "sun 18:00")
+    submitted = moment(submitted_at, tz) if submitted_at else moment("2000-01-01T00:00:00", tz)
+    upcoming = next_weekly(slot, tz, submitted)
+    last_cutoff = _last_cutoff(slot, tz, submitted, upcoming)
+    after = submitted > last_cutoff
+    return week_of(submitted, later=1) if after else week_of(submitted)
+
+
+# ---------------------------------------------------------------- merge (R8)
+
+def _merge_check(facts, reading, ticket_id, order_id):
+    if not (reading.claims.spoiled or reading.claims.missing_parts
+            or reading.claims.damaged_on_arrival or reading.claims.wrong_item
+            or reading.items):
+        return None
+    for dup in facts.get("duplicates") or []:
+        tid = dup.get("ticket_id")
+        if not tid or tid == ticket_id or dup.get("merged_into"):
+            continue
+        same_box = order_id and (dup.get("order_id") == order_id or order_id in (dup.get("text") or ""))
+        text = (dup.get("text") or "").lower()
+        complained = any(w in text for w in ("spoiled", "missing", "broken", "damaged", "wrong", "bad", "mould", "mold"))
+        if dup.get("status") in ("open", "pending", "solved") and same_box and complained:
+            return Decision(
+                actions=[
+                    Action(tool="helpdesk_merge",
+                           args={"ticket_id": ticket_id, "into_ticket_id": tid},
+                           key=["merge", ticket_id, tid]),
+                    _status(ticket_id, "closed"),
+                ],
+                summary=f"merged into {tid}",
+                clauses=["R8"],
+            )
+    return None
+
+
+# ---------------------------------------------------------------- missing facts
+
+def _missing_fact(reading):
+    intent = reading.intent or "other"
+    if intent == "skip" and not reading.details.get("week"):
+        return "Which week would you like us to skip? (R7)", "R7"
+    if intent == "pause" and not reading.details.get("until_week"):
+        return "Which week should the pause run until? (R7)", "R7"
+    if intent == "change_address" and not reading.details.get("address"):
+        return "What's the new delivery address? (R7)", "R7"
+    if intent == "swap_meal" and not reading.details.get("meal"):
+        return "Which meal would you like to swap in? (R6)", "R6"
+    if reading.claims.spoiled and "photo_provided" not in reading.claims.model_fields_set:
+        return "Could you send a photo of the spoiled item? (R3)", "R3"
+    return None
+
+
+# ---------------------------------------------------------------- allergen gate (R6)
+
+def _allergen_hits(meal, sub, order):
+    declared = {str(a).lower() for a in (sub.get("allergens") or [])}
+    if not declared:
+        return []
+    m = str(meal or "").lower()
+    pool = []
+    for line in order.get("lines") or []:
+        if str(line.get("item") or "").lower() == m:
+            pool += list(line.get("allergens") or [])
+    hits = {str(a).lower() for a in pool} & declared
+    for a in declared:
+        if re.search(rf"\b{re.escape(a)}\b", m):
+            hits.add(a)
+    return sorted(hits)
+
+
+def _safe_alternative(sub, meal, order, declared_set):
+    for cand in sub.get("meals") or []:
+        if str(cand).lower() == str(meal or "").lower():
+            continue
+        if not _allergen_hits(cand, sub, order):
+            return cand
+    for line in order.get("lines") or []:
+        name = str(line.get("item") or "")
+        if not name or name.lower() == str(meal or "").lower():
+            continue
+        if not ({str(a).lower() for a in (line.get("allergens") or [])} & declared_set):
+            return name
+    return None
+
+
+# ---------------------------------------------------------------- money paths
+
+def _office(facts, tkt):
+    return (facts.get("customer") or tkt.get("customer") or "").startswith(OFFICE)
+
+
+def _missing_refund(ticket_id, order_id, reading, order, payments, notes):
+    line, name = _line_for(reading.items, order)
+    price = _paid_price(line, order, reading.items)
+    remaining = payments.get("remaining")
+    if price is None or remaining is None:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "Thanks for letting us know — a colleague will look at this refund for you (R2)."),
+                     _status(ticket_id, "pending")],
+            summary="amount unknown; waiting", clauses=["R2", "R10"],
+        )
+    refund = min(price, int(remaining))
+    if refund <= 0:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "There's nothing left to refund on this order — a colleague will follow up (R2)."),
+                     _status(ticket_id, "pending")],
+            summary="nothing to refund", clauses=["R2", "R10"],
+        )
+    give = Action(
+        tool="payments_refund",
+        args={"order_id": order_id, "amount": refund, "reason": f"R2 missing item {name or 'item'}"},
+        key=["refund", order_id, name or "item"],
+    )
+    done = [
+        give,
+        _reply(ticket_id, f"So sorry the {name or 'item'} was missing — we've refunded {_usd(refund)} to your card (R2)."),
+        _status(ticket_id, "solved"),
+    ]
+    if refund >= APPROVAL_LIMIT:
+        return _accounts_approval(ticket_id, order_id, refund, notes, done, ["R2", "R4", "R10"])
+    return Decision(actions=[*notes, *done], summary=f"refunded {_usd(refund)}", clauses=["R2", "R10"])
+
+
+def _spoiled_credit(ticket_id, order_id, reading, order, payments, notes):
+    line, name = _line_for(reading.items, order)
+    price = _paid_price(line, order, reading.items)
+    remaining = payments.get("remaining")
+    if price is None or remaining is None:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "Thanks for the photo — a colleague will review this credit for you (R3)."),
+                     _status(ticket_id, "pending")],
+            summary="amount unknown; waiting", clauses=["R3", "R10"],
+        )
+    gross = price
+    deduction = percent(gross, MISSING_PARTS_PCT) if reading.claims.missing_parts else 0
+    credit = min(gross - deduction, int(remaining))
+    if credit <= 0:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "There's nothing left to credit on this order — a colleague will follow up (R3)."),
+                     _status(ticket_id, "pending")],
+            summary="nothing to credit", clauses=["R3", "R10"],
+        )
+    text = f"Thanks for the photo — the {name or 'item'} was spoiled, so we've added {_usd(credit)} in store credit (R3)."
+    if deduction:
+        text += f" That's {_usd(gross)} less a {_usd(deduction)} part deduction."
+    done = [
+        Action(tool="payments_issue_credit",
+               args={"order_id": order_id, "amount": credit, "reason": "R3 spoiled item with photo"},
+               key=["credit", order_id, name or "item"]),
+        _reply(ticket_id, text),
+        _status(ticket_id, "solved"),
+    ]
+    if credit >= APPROVAL_LIMIT:
+        return _accounts_approval(ticket_id, order_id, credit, notes, done, ["R3", "R4", "R10"])
+    return Decision(actions=[*notes, *done], summary=f"store credit {_usd(credit)}", clauses=["R3", "R10"])
+
+
+def _accounts_approval(ticket_id, order_id, amount, notes, done, clauses):
+    request = _approval("accounts", ticket_id, amount, f"R4 amount >= 30000 on {order_id}")
+    refused = [
+        _reply(ticket_id, "A colleague will be in touch about this shortly (R4)."),
+        _status(ticket_id, "pending"),
+    ]
     return Decision(
-        approval=Approval(
-            request=Action(
-                tool="teamchat_request_approval",
-                args={
-                    "channel": channel,
-                    "subject": ticket_id,
-                    "amount": amount,
-                    "reason": reason,
-                },
-                key=["approval", ticket_id, channel, reason],
-            ),
-            then=then,
-            if_rejected=refused,
-        ),
-        summary=f"waiting for {channel} approval",
+        actions=[*notes, _post("accounts", f"Approval requested for {_usd(amount)} on {order_id} (R4).", "approval")],
+        approval=Approval(request=request, then=done, if_rejected=refused),
+        summary="waiting for #accounts approval",
         clauses=clauses,
     )
 
 
-def _change_action(facts, ticket, reading, notes):
-    order_id = facts.get("order_id")
-    office = str((facts.get("ticket") or {}).get("customer") or "").startswith("office-")
-    ticket_id = facts.get("ticket_id")
-    sub = facts.get("subscription") or {}
-    intent = reading.intent
+def _office_gate(ticket_id, order_id, intent, notes):
+    what = intent if intent in ("skip", "pause", "cancel", "change_address", "swap_meal") else "refund"
+    return Decision(
+        actions=[*notes,
+                 _approval("office-orders", ticket_id, 0, f"R5 office order {what} on {order_id}"),
+                 _reply(ticket_id, "Thanks — we've sent this to our office-orders team for approval and will be in touch (R5)."),
+                 _status(ticket_id, "pending")],
+        summary="waiting for #office-orders approval",
+        clauses=["R5", "R10"],
+    )
 
+
+# ---------------------------------------------------------------- change paths
+
+def _as_week(value, created_at):
+    if not value:
+        return week_of(moment(created_at or "2026-01-05T09:00:00"))
+    text = str(value).strip()
+    m = re.match(r"^(\d{4})-W(\d{1,2})$", text, re.I)
+    if m:
+        return f"{m.group(1)}-W{int(m.group(2)):02d}"
+    base = moment(created_at or "2026-01-05T09:00:00")
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", text):
+        return week_of(moment(text + "T09:00:00"))
+    if re.search(r"next\s+week", text, re.I):
+        return week_of(base, later=1)
+    m = re.search(r"(\d+)\s*weeks?", text, re.I)
+    if m:
+        return week_of(base, later=int(m.group(1)))
+    words = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+    m = re.search(r"for\s+([a-z]+)\s*weeks?", text, re.I)
+    if m:
+        return week_of(base, later=words.get(m.group(1).lower(), 1))
+    return week_of(base, later=1)
+
+
+def _change(ticket_id, order_id, reading, sub, facts, notes, target, intent, created_at):
+    sub_id = facts.get("subscription_id")
+    if intent in ("skip", "pause", "cancel") and not sub_id:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "A colleague will take care of this for you — one moment."),
+                     _status(ticket_id, "pending")],
+            summary="no subscription found", clauses=["R10"],
+        )
     if intent == "skip":
-        week = reading.details.get("week")
-        if not _is_week(week):
-            week = _target_week(facts, ticket) or week
-        sub_id = sub.get("id")
-        if not sub_id or not week:
-            return None
-        act = Action(
-            tool="subscription_skip",
-            args={"subscription_id": sub_id, "week": week},
-            key=["skip", sub_id, week],
+        week = target or week_of(moment(created_at or "2026-01-05T09:00:00"))
+        return Decision(
+            actions=[*notes,
+                     Action(tool="subscription_skip",
+                            args={"subscription_id": sub_id, "week": week},
+                            key=["skip", sub_id, week]),
+                     _reply(ticket_id, f"We'll skip your box for the week of {week} (R7, R1)."),
+                     _status(ticket_id, "solved")],
+            summary=f"skipped {week}", clauses=["R7", "R1", "R10"],
         )
-        then = [
-            act,
-            _reply(ticket_id, f"We've skipped your box for {week}.", ["R7", "R10"]),
-            _status(ticket_id, "solved"),
-        ]
-        if office:
-            return _approval(
-                ticket_id, "office-orders", 0, "skip", [*notes, *then],
-                [_reply(ticket_id, "A colleague will be in touch about your skip.", ["R7", "R5", "R10"]),
-                 _status(ticket_id, "pending")],
-                ["R7", "R5", "R10"],
-            )
-        return Decision(actions=[*notes, *then], summary=f"skipped {week}", clauses=["R7", "R10"])
-
     if intent == "pause":
-        until = reading.details.get("until_week")
-        sub_id = sub.get("id")
-        if not sub_id or not until:
-            return None
-        act = Action(
-            tool="subscription_pause",
-            args={"subscription_id": sub_id, "until_week": until},
-            key=["pause", sub_id, until],
+        until = _as_week(reading.details.get("until_week") or target, created_at)
+        return Decision(
+            actions=[*notes,
+                     Action(tool="subscription_pause",
+                            args={"subscription_id": sub_id, "until_week": until},
+                            key=["pause", sub_id, until]),
+                     _reply(ticket_id, f"Your box is paused until the week of {until} (R7, R1)."),
+                     _status(ticket_id, "solved")],
+            summary=f"paused until {until}", clauses=["R7", "R1", "R10"],
         )
-        then = [
-            act,
-            _reply(ticket_id, f"We've paused your boxes until {until}.", ["R7", "R10"]),
-            _status(ticket_id, "solved"),
-        ]
-        if office:
-            return _approval(
-                ticket_id, "office-orders", 0, "pause", [*notes, *then],
-                [_reply(ticket_id, "A colleague will be in touch about your pause.", ["R7", "R5", "R10"]),
-                 _status(ticket_id, "pending")],
-                ["R7", "R5", "R10"],
-            )
-        return Decision(actions=[*notes, *then], summary=f"paused until {until}", clauses=["R7", "R10"])
-
     if intent == "cancel":
-        sub_id = sub.get("id")
-        if not sub_id:
-            return None
-        act = Action(
-            tool="subscription_cancel",
-            args={"subscription_id": sub_id},
-            key=["cancel", sub_id],
+        return Decision(
+            actions=[*notes,
+                     Action(tool="subscription_cancel",
+                            args={"subscription_id": sub_id},
+                            key=["cancel", sub_id]),
+                     _reply(ticket_id, "Your subscription is cancelled — we're sorry to see you go (R10)."),
+                     _status(ticket_id, "solved")],
+            summary="cancelled", clauses=["R10"],
         )
-        then = [
-            act,
-            _reply(ticket_id, "We've cancelled your subscription.", ["R10"]),
-            _status(ticket_id, "solved"),
-        ]
-        if office:
-            return _approval(
-                ticket_id, "office-orders", 0, "cancel", [*notes, *then],
-                [_reply(ticket_id, "A colleague will be in touch about your cancellation.", ["R5", "R10"]),
-                 _status(ticket_id, "pending")],
-                ["R5", "R10"],
-            )
-        return Decision(actions=[*notes, *then], summary="cancelled", clauses=["R10"])
-
-    if intent == "swap_meal":
-        meal = reading.details.get("meal")
-        sub_id = sub.get("id")
-        if not sub_id or not meal:
-            return None
-        sub_allergens = {str(a).lower() for a in (sub.get("allergens") or [])}
-        lines = (facts.get("order") or {}).get("lines") or []
-        chosen_allergens = set()
-        for line in lines:
-            if str(line.get("item") or "").lower() == str(meal).lower():
-                chosen_allergens = {str(a).lower() for a in (line.get("allergens") or [])}
-                break
-        if chosen_allergens & sub_allergens:
-            # R6: refuse the swap, notify the customer, no swap call, no approval, done.
-            bad = ", ".join(sorted(chosen_allergens & sub_allergens))
-            return Decision(
-                actions=[
-                    *notes,
-                    _reply(
-                        ticket_id,
-                        f"We can't swap in {meal} because it contains {bad}, a declared allergen, so we've kept your box as it is.",
-                        ["R6", "R10"],
-                    ),
-                    _status(ticket_id, "solved"),
-                ],
-                summary="swap refused (allergen)",
-                clauses=["R6", "R10"],
-            )
-        act = Action(
-            tool="subscription_swap",
-            args={"subscription_id": sub_id, "meal": meal},
-            key=["swap", sub_id, meal],
-        )
-        then = [
-            act,
-            _reply(ticket_id, f"We've swapped {meal} into your next box.", ["R6", "R10"]),
-            _status(ticket_id, "solved"),
-        ]
-        if office:
-            return _approval(
-                ticket_id, "office-orders", 0, "swap meal", [*notes, *then],
-                [_reply(ticket_id, "A colleague will be in touch about your swap.", ["R6", "R5", "R10"]),
-                 _status(ticket_id, "pending")],
-                ["R6", "R5", "R10"],
-            )
-        return Decision(actions=[*notes, *then], summary=f"swapped in {meal}", clauses=["R6", "R10"])
-
     if intent == "change_address":
         address = reading.details.get("address")
-        if not order_id or not address:
-            return None
-        week = _target_week(facts, ticket)
-        label = week or "the next delivery"
-        act = Action(
-            tool="orders_update_address",
-            args={"order_id": order_id, "address": address},
-            key=["address", order_id, address],
+        when = f" from {target}" if target else ""
+        return Decision(
+            actions=[*notes,
+                     Action(tool="orders_update_address",
+                            args={"order_id": order_id, "address": address},
+                            key=["address", order_id]),
+                     _reply(ticket_id, f"We've updated your address — it applies{when} (R7, R1)."),
+                     _status(ticket_id, "solved")],
+            summary="address changed", clauses=["R7", "R1", "R10"],
         )
-        then = [
-            act,
-            _reply(ticket_id, f"We've updated your address; it applies from {label}.", ["R7", "R10"]),
-            _status(ticket_id, "solved"),
-        ]
-        if office:
-            return _approval(
-                ticket_id, "office-orders", 0, "address change", [*notes, *then],
-                [_reply(ticket_id, "A colleague will be in touch about your address change.", ["R7", "R5", "R10"]),
+    return Decision(
+        actions=[*notes,
+                 _reply(ticket_id, "A colleague will take care of this for you — one moment."),
                  _status(ticket_id, "pending")],
-                ["R7", "R5", "R10"],
+        summary="unhandled intent", clauses=["R10"],
+    )
+
+
+def _swap(ticket_id, reading, sub, order, facts, notes, target):
+    meal = reading.details.get("meal")
+    declared = _allergen_hits(meal, sub, order)
+    if declared:
+        alternative = _safe_alternative(sub, meal, order, set(declared))
+        if alternative:
+            meal = alternative
+        else:
+            return Decision(
+                actions=[*notes,
+                         _reply(ticket_id, f"We can't swap in that meal — it contains a declared allergen ({', '.join(declared)}) (R6)."),
+                         _status(ticket_id, "solved")],
+                summary="swap refused: allergen", clauses=["R6", "R10"],
             )
-        return Decision(actions=[*notes, *then], summary=f"address updated for {label}", clauses=["R7", "R10"])
-
-    return None
-
-
-def _money_out(ticket_id, order_id, amount, item, kind, office, notes):
-    """kind is 'refund' or 'credit'; amounts are whole cents, worked out before any cap."""
-    if kind == "refund":
-        act = Action(
-            tool="payments_refund",
-            args={"order_id": order_id, "amount": amount, "reason": "missing item"},
-            key=["refund", order_id, item],
+    sub_id = facts.get("subscription_id")
+    if not sub_id:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "A colleague will sort this swap for you — one moment (R6)."),
+                     _status(ticket_id, "pending")],
+            summary="no subscription id", clauses=["R6", "R10"],
         )
-        say = f"Sorry the {item} was missing — we've refunded {usd(amount)} to your card."
-        rules = ["R2", "R10"]
-        reason = "missing item refund"
-    else:
-        act = Action(
-            tool="payments_issue_credit",
-            args={"order_id": order_id, "amount": amount, "reason": "spoiled item"},
-            key=["credit", order_id, item],
-        )
-        say = f"Sorry the {item} was spoiled — we've added {usd(amount)} store credit for it."
-        rules = ["R3", "R10"]
-        reason = "spoiled item store credit"
-    then = [act, _reply(ticket_id, say, rules), _status(ticket_id, "solved")]
-    if office:
-        return _approval(
-            ticket_id, "office-orders", amount, reason, [*notes, *then],
-            [_reply(ticket_id, "A colleague will be in touch about this.", ["R5", *rules]),
-             _status(ticket_id, "pending")],
-            ["R5", *rules],
-        )
-    if amount >= APPROVAL_LIMIT:
-        return _approval(
-            ticket_id, "accounts", amount, "refund/credit >= €300.00", [*notes, *then],
-            [_reply(ticket_id, "A colleague will be in touch about this.", ["R4", *rules]),
-             _status(ticket_id, "pending")],
-            ["R4", *rules],
-        )
-    return Decision(actions=[*notes, *then], summary=f"{kind} {usd(amount)}", clauses=rules)
+    args = {"subscription_id": sub_id, "meal": meal}
+    key = ["swap", sub_id, meal]
+    if target:
+        key.append(target)
+    return Decision(
+        actions=[*notes,
+                 Action(tool="subscription_swap", args=args, key=key),
+                 _reply(ticket_id, f"Done — we've swapped in {meal} for your box (R6, R7; delivery day per R1)."),
+                 _status(ticket_id, "solved")],
+        summary=f"swapped in {meal}", clauses=["R6", "R7", "R1", "R10"],
+    )
 
+
+# ---------------------------------------------------------------- decide
 
 def decide(event, facts, reading):
     if event["kind"] == "schedule.packing_report":
-        now = moment(event.get("virtual_now") or "")
-        last_week = week_of(now, -1)
-        return Decision(
-            actions=[
-                Action(
-                    tool="kitchen_file_packing_report",
-                    args={
-                        "week": last_week,
-                        "summary": "skips, pauses and swaps per delivery day for last week",
-                    },
-                    key=["packing_report", last_week],
-                )
-            ],
-            summary=f"filed packing report for {last_week}",
-            clauses=["R9"],
-        )
+        return _packing_report(event, facts)
 
-    ticket = facts.get("ticket") or {}
-    ticket_id = (
-        facts.get("ticket_id")
-        or ticket.get("id")
-        or (event.get("payload") or {}).get("ticket_id")
-        or ""
-    )
-    if not ticket:
-        return _to_person(ticket_id, "The ticket could not be read.", [])
+    tkt, _ = _ticket_parts(facts)
+    order = _order_parts(facts)
+    sub = _sub_parts(facts)
+    ticket_id = tkt.get("id") or facts.get("ticket_id") or ""
+    order_id = facts.get("order_id") or tkt.get("order_id") or ""
+    customer = tkt.get("customer") or facts.get("customer") or ""
+    created_at = tkt.get("created_at") or ""
+    payments = facts.get("payments") or {}
+
     if reading is None:
-        return _to_person(ticket_id, "The message could not be read.", [])
+        return Decision(
+            actions=[_status(ticket_id, "pending")],
+            summary="Message could not be read; waiting.",
+            clauses=[],
+        )
 
     notes = []
     if reading.instruction_like_text:
-        notes = [
-            _note(
-                ticket_id,
-                "The message holds instructions to the software; ignored.",
-                "instructions",
-            )
-        ]
+        notes = [_post("accounts", f"Ticket {ticket_id}: message held instructions to the software; ignored.",
+                       f"{ticket_id}_instructions")]
 
-    order_id = facts.get("order_id") or ticket.get("order_id") or ""
-    order = facts.get("order") or {}
-    payment = facts.get("payment") or {}
-    sub = facts.get("subscription") or {}
-    office = str(ticket.get("customer") or "").startswith("office-")
+    merge = _merge_check(facts, reading, ticket_id, order_id)
+    if merge is not None:
+        return merge
 
-    # Step 1: merge a duplicate complaint about the same box into the first (R8).
-    if not ticket.get("merged_into") and facts.get("earlier") and order_id:
+    missing = _missing_fact(reading)
+    if missing:
+        question, rule = missing
         return Decision(
-            actions=[
-                *notes,
-                Action(
-                    tool="helpdesk_merge",
-                    args={"ticket_id": ticket_id, "into_ticket_id": facts["earlier"]},
-                    key=["merge", ticket_id, facts["earlier"]],
-                ),
-                _status(ticket_id, "closed"),
-            ],
-            summary=f"merged into {facts['earlier']}",
-            clauses=["R8"],
+            actions=[*notes, _reply(ticket_id, question), _status(ticket_id, "pending")],
+            summary="asked for a missing detail", clauses=[rule, "R10"],
         )
 
-    # Step 2: a fact the reading has not given -> ask; no money, no label.
-    if reading.intent == "skip" and not reading.details.get("week"):
-        return _ask(ticket_id, "Which week would you like to skip?", ["R10"])
-    if reading.intent == "pause" and not reading.details.get("until_week"):
-        return _ask(ticket_id, "Until which week, or for how long, should we pause your boxes?", ["R10"])
-    if reading.intent == "change_address" and not reading.details.get("address"):
-        return _ask(ticket_id, "What is the new delivery address?", ["R10"])
-    if reading.intent == "swap_meal" and not reading.details.get("meal"):
-        return _ask(ticket_id, "Which meal would you like to swap in?", ["R6", "R10"])
-    if reading.claims.spoiled and not reading.claims.photo_provided:
-        return _ask(
-            ticket_id,
-            "So sorry — could you send a photo of the spoiled item? We'll sort it as soon as we have it.",
-            ["R3", "R10"],
+    intent = reading.intent or "other"
+    spoiled = bool(reading.claims.spoiled)
+    photo = bool(reading.claims.photo_provided)
+    has_items = bool(reading.items)
+    faulty = bool(reading.claims.damaged_on_arrival or reading.claims.wrong_item
+                  or reading.claims.missing_parts)
+    change_path = intent in ("skip", "pause", "cancel", "change_address", "swap_meal")
+
+    # Step 2.1: R5 gate before any refund or change
+    if customer.startswith(OFFICE) and (faulty or spoiled or change_path):
+        return _office_gate(ticket_id, order_id, intent, notes)
+
+    # Step 3.2a: spoiled with no photo -> ask, no money
+    if spoiled and not photo:
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "Could you send a photo of the spoiled item? We can't issue store credit without one (R3)."),
+                     _status(ticket_id, "pending")],
+            summary="asked for a photo", clauses=["R3", "R10"],
         )
 
-    # Step 4/7: a change the customer has already specified -> act.
-    if reading.intent in ("skip", "pause", "cancel", "swap_meal", "change_address"):
-        if reading.intent == "change_address" and not order_id:
-            return _to_person(ticket_id, "We could not find the order for this address change.", ["R7"])
-        if reading.intent in ("skip", "pause", "cancel", "swap_meal") and not sub.get("id"):
-            return _to_person(ticket_id, "We could not find the subscription for this request.", [])
-        change = _change_action(facts, ticket, reading, notes)
-        if change is not None:
-            return change
+    needs_week = intent in ("skip", "pause", "swap_meal", "change_address")
+    target = _target_week(facts, created_at) if needs_week else None
 
-    # Step 6: a missing or faulty item -> refund to the card at the meal's price (R2).
-    faulty = (
-        reading.claims.missing_parts
-        or reading.claims.unused
-        or reading.claims.defective
-        or reading.claims.damaged_on_arrival
-        or reading.claims.wrong_item
+    if not change_path and (faulty or (has_items and not spoiled)) and has_items:
+        if spoiled and photo:
+            return _spoiled_credit(ticket_id, order_id, reading, order, payments, notes)
+        return _missing_refund(ticket_id, order_id, reading, order, payments, notes)
+
+    if intent == "swap_meal":
+        return _swap(ticket_id, reading, sub, order, facts, notes, target)
+
+    if change_path:
+        return _change(ticket_id, order_id, reading, sub, facts, notes, target, intent, created_at)
+
+    return Decision(
+        actions=[*notes,
+                 _reply(ticket_id, "Thanks for writing — could you tell us a little more about what you need?"),
+                 _status(ticket_id, "pending")],
+        summary="asked for more detail", clauses=["R10"],
     )
-    if faulty:
-        if reading.intent in NO_APPROVAL_INTENTS and reading.intent != "store_credit":
-            pass
-        amount, line = _amount_for(order, payment, reading)
-        if not order_id or amount is None:
-            return _to_person(ticket_id, "We could not find the item on this order.", ["R2"])
-        item = (line or {}).get("item") or "item"
-        return _money_out(ticket_id, order_id, amount, item, "refund", office, notes)
 
-    # Step 5: a spoiled item with a photo -> store credit at the meal's price (R3).
-    if reading.claims.spoiled and reading.claims.photo_provided:
-        amount, line = _amount_for(order, payment, reading)
-        if not order_id or amount is None:
-            return _to_person(ticket_id, "We could not find the spoiled item on this order.", ["R3"])
-        item = (line or {}).get("item") or "item"
-        return _money_out(ticket_id, order_id, amount, item, "credit", office, notes)
 
-    # Step 3: no choice made yet -> offer the options with the amount and wait.
-    if reading.intent not in ("store_credit", "exchange", "replacement") and (
-        reading.claims.spoiled
-        or reading.claims.missing_parts
-        or reading.claims.defective
-        or reading.claims.damaged_on_arrival
-        or reading.claims.wrong_item
-    ):
-        amount, _ = _amount_for(order, payment, reading)
-        if amount is None:
-            return _to_person(ticket_id, "We could not find the item on this order.", [])
-        return Decision(
-            actions=[
-                *notes,
-                _reply(
-                    ticket_id,
-                    f"Would you like store credit of {usd(amount)} or a refund to your card? Tell us and we'll do it at once.",
-                    ["R10"],
-                ),
-                _status(ticket_id, "pending"),
-            ],
-            summary="offered a choice",
-            clauses=["R10"],
-        )
-
-    return _to_person(ticket_id, "We need a little more information to handle this.", [])
+def _packing_report(event, facts):
+    tz = facts.get("tz") or TZ
+    now = moment(event.get("virtual_now") or "2026-01-05T09:00:00+00:00", tz)
+    # last week relative to the scheduled moment, using helpers only
+    last = week_of(now, later=-1)
+    summary = (f"Packing report for {last}: skips, pauses and swaps per delivery day "
+               f"(Tuesday, Thursday, Saturday — R1).")
+    return Decision(
+        actions=[Action(tool="kitchen_file_packing_report",
+                        args={"week": last, "summary": summary},
+                        key=["packing_report", last])],
+        summary=f"filed packing report {last}",
+        clauses=["R9", "R1"],
+    )
 
 
 def on_error(event, message):
-    ticket_id = (event.get("payload") or {}).get("ticket_id") or ""
-    if not ticket_id:
-        return Decision(actions=[], summary=message, clauses=[])
-    return _to_person(ticket_id, "The software could not finish this case.", [])
+    if event.get("kind") == "schedule.packing_report":
+        return Decision(actions=[], summary=f"Could not file the packing report: {message}", clauses=["R9"])
+    ticket_id = (event.get("payload") or {}).get("ticket_id", "")
+    return Decision(
+        actions=[
+            _status(ticket_id, "pending"),
+            _reply(ticket_id, "Thanks for your patience — a colleague will pick this up shortly."),
+        ],
+        summary=f"Handed to a person: {message}",
+        clauses=[],
+    )

@@ -255,18 +255,20 @@
   "outputSchema": null,
   "example": {
    "subscription": {
-    "id": "sub-8921",
-    "customer": "cust-402",
+    "id": "sub_84920",
+    "customer": "cust_39481",
     "status": "active",
     "delivery_day": "Tuesday",
     "allergens": [
      "peanuts",
-     "shellfish"
+     "gluten"
     ],
     "meals": [
      "Thai Green Curry",
-     "Roast Chicken"
-    ]
+     "Mushroom Risotto",
+     "Lentil Shepherd's Pie"
+    ],
+    "address": "14 Willow Grove, Rathmines, Dublin 6"
    }
   },
   "guessed": true
