@@ -256,22 +256,16 @@
   "example": {
    "subscription": {
     "id": "sub-8921",
-    "customer": "cust-4021",
+    "customer": "cust-402",
     "status": "active",
     "delivery_day": "Tuesday",
     "allergens": [
      "peanuts",
-     "gluten"
+     "shellfish"
     ],
     "meals": [
-     {
-      "item": "Wild Mushroom Risotto",
-      "qty": 2
-     },
-     {
-      "item": "Lemon Herb Salmon",
-      "qty": 1
-     }
+     "Thai Green Curry",
+     "Roast Chicken"
     ]
    }
   },
