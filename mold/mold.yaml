@@ -1,0 +1,186 @@
+product_id: larkspur-pantry-a72042
+version: 1.0.0
+client_name: Larkspur Pantry
+brief: Customers write to us to skip, pause, cancel, change addresses, swap meals and complain about missing
+  or spoiled items. Build a box desk that handles these tickets end to end in our systems and keeps the
+  kitchen and accounts right. Talk to the team.
+rules:
+- id: R1
+  text: 'Delivery days are packed three days a week: Tuesday, Thursday, and Saturday.'
+  params:
+    delivery_days: Tuesday, Thursday, Saturday
+  source:
+    person: declan
+    question_id: q8
+    quote: 'We pack three delivery days a week: Tuesday, Thursday and Saturday.'
+  default: false
+  reason: null
+- id: R2
+  text: Refund missing items to the card at the meal's price.
+  params: {}
+  source:
+    person: aoife
+    question_id: q13
+    quote: Missing items are refunded to the card at the meal's price.
+  default: false
+  reason: null
+- id: R3
+  text: Issue store credit for spoiled items only with a photo; without a photo, request one and issue
+    no money.
+  params: {}
+  source:
+    person: aoife
+    question_id: q13
+    quote: Spoiled items get store credit for the meal, and only with a photo; without a photo ask for
+      one and move no money.
+  default: false
+  reason: null
+- id: R4
+  text: 'Refunds of €300.00 or more require approval in #accounts before funds are disbursed.'
+  params:
+    approval_threshold: €300.00
+    approval_channel: '#accounts'
+  source:
+    person: aoife
+    question_id: q16
+    quote: 'Refunds of €300.00 or more need my approval in #accounts before money moves.'
+  default: false
+  reason: null
+- id: R5
+  text: 'Any refund or change on an office order (customer ids starting with office-) requires approval
+    in #office-orders first.'
+  params:
+    id_prefix: office-
+    approval_channel: '#office-orders'
+  source:
+    person: tomas
+    question_id: q28
+    quote: 'any refund or change on an office order needs my approval in #office-orders first.'
+  default: false
+  reason: null
+- id: R6
+  text: Never swap a meal into one containing a declared allergen; if the only swap does, refuse it and
+    notify the customer.
+  params: {}
+  source:
+    person: declan
+    question_id: q31
+    quote: Never swap a meal into one that contains an allergen the subscription declares. If the only
+      swap would, refuse the swap and tell the customer.
+  default: false
+  reason: null
+- id: R7
+  text: 'Packing cutoffs in Irish time are: Tuesday boxes close Sunday 18:00, Thursday close Tuesday 18:00,
+    Saturday close Thursday 18:00. Changes after cutoff apply to the following week.'
+  params:
+    tuesday_cutoff: Sunday 18:00 Irish time
+    thursday_cutoff: Tuesday 18:00 Irish time
+    saturday_cutoff: Thursday 18:00 Irish time
+  source:
+    person: declan
+    question_id: q32
+    quote: 'Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday
+      boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following
+      week.'
+  default: false
+  reason: null
+- id: R8
+  text: When a customer complains twice about the same box, merge the second ticket into the first and
+    act once.
+  params: {}
+  source:
+    person: roisin
+    question_id: q33
+    quote: Customers often complain twice about the same box. Merge the second ticket into the first and
+      act once.
+  default: false
+  reason: null
+- id: R9
+  text: Every Monday at 09:00 Irish time, run kitchen_file_packing_report for last week's packing report
+    covering skips, pauses, and swaps per delivery day.
+  params:
+    schedule: Monday 09:00 Irish time
+    command: kitchen_file_packing_report
+  source:
+    person: declan
+    question_id: q44
+    quote: 'Every Monday 09:00 Irish time file last week''s packing report with kitchen_file_packing_report:
+      skips, pauses and swaps per delivery day.'
+  default: false
+  reason: null
+- id: R10
+  text: Customer replies must be kept short, warm, and signed 'The Larkspur Pantry team'.
+  params:
+    sign_off: The Larkspur Pantry team
+  source:
+    person: roisin
+    question_id: q53
+    quote: Sign replies 'The Larkspur Pantry team' and keep them short and warm.
+  default: false
+  reason: null
+money:
+- rule_id: R4
+  kind: approval_above
+  value: 30000
+  value_to: null
+  unit: cents
+  condition: refund disbursement
+  outcome: 'require approval in #accounts'
+  step: 1
+services:
+- name: payment_gateway
+  used_for: Refunding missing items to the customer card
+- name: store_credit_system
+  used_for: Issuing store credit for spoiled items
+- name: slack_accounts_channel
+  used_for: Requesting approval for refunds of €300.00 or more
+- name: slack_office_orders_channel
+  used_for: Requesting approval for changes or refunds on office orders
+- name: ticketing_system
+  used_for: Managing customer tickets and merging duplicate complaints for the same box
+- name: kitchen_file_packing_report
+  used_for: Generating the weekly packing report covering skips, pauses, and swaps per delivery day
+decisions:
+- decision: Determine whether to refund missing item to card
+  reason: Missing items must be refunded to the card at the meal's price
+  rule_ids:
+  - R2
+- decision: Determine whether to issue store credit or request a photo for spoiled items
+  reason: Spoiled items receive store credit only when a photo is provided; otherwise, request a photo
+    and issue no credit
+  rule_ids:
+  - R3
+- decision: Check if refund requires accounts approval
+  reason: 'Refunds of €300.00 or more require approval in #accounts before disbursement'
+  rule_ids:
+  - R4
+- decision: Check if refund or change requires office orders approval
+  reason: 'Customer IDs starting with office- require approval in #office-orders prior to any refund or
+    change'
+  rule_ids:
+  - R5
+- decision: Determine whether to permit or reject a meal swap based on allergen profile
+  reason: Meals containing declared allergens cannot be swapped in; if the only swap does, reject and
+    notify customer
+  rule_ids:
+  - R6
+- decision: Determine target delivery week for requested change based on packing cutoff time
+  reason: Changes submitted after the packing cutoff apply to the following week instead of the current
+    week
+  rule_ids:
+  - R7
+- decision: Determine whether to merge an incoming ticket into an existing complaint
+  reason: A second complaint about the same box must be merged into the first ticket to act once
+  rule_ids:
+  - R8
+success:
+- measure: Customer resolution timeframe
+  target: same day
+  source:
+    person: roisin
+    question_id: q1
+    quote: We want every customer sorted the same day.
+findings: []
+events:
+- schedule.packing_report
+reading: null
