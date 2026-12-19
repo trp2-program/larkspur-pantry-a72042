@@ -1,5 +1,5 @@
 product_id: larkspur-pantry-a72042
-version: 1.0.0
+version: 1.1.0
 client_name: Larkspur Pantry
 brief: Customers write to us to skip, pause, cancel, change addresses, swap meals and complain about missing
   or spoiled items. Build a box desk that handles these tickets end to end in our systems and keeps the
@@ -16,12 +16,14 @@ rules:
   default: false
   reason: null
 - id: R2
-  text: Refund missing items to the card at the meal's price.
+  text: Refund missing items to the card at the meal's price. Spoiled items with a photo are refunded
+    to the card instead of credited; issue store credit for spoiled items only with a photo; without a
+    photo, request one and issue no money.
   params: {}
   source:
-    person: aoife
-    question_id: q13
-    quote: Missing items are refunded to the card at the meal's price.
+    person: change order
+    question_id: larkspur-change-1
+    quote: spoiled items with a photo are refunded to the card
   default: false
   reason: null
 - id: R3
@@ -36,14 +38,13 @@ rules:
   default: false
   reason: null
 - id: R4
-  text: 'Refunds of €300.00 or more require approval in #accounts before funds are disbursed.'
-  params:
-    approval_threshold: €300.00
-    approval_channel: '#accounts'
+  text: 'Refunds for missing items over €20.00 require Aoife''s approval in #accounts before funds are
+    disbursed; refunds of €300.00 or more require approval in #accounts before funds are disbursed.'
+  params: {}
   source:
-    person: aoife
-    question_id: q16
-    quote: 'Refunds of €300.00 or more need my approval in #accounts before money moves.'
+    person: change order
+    question_id: larkspur-change-1
+    quote: 'refunds for missing items over €20 need Aoife''s approval in #accounts'
   default: false
   reason: null
 - id: R5
@@ -70,18 +71,13 @@ rules:
   default: false
   reason: null
 - id: R7
-  text: 'Packing cutoffs in Irish time are: Tuesday boxes close Sunday 18:00, Thursday close Tuesday 18:00,
+  text: 'Packing cutoffs in Irish time are: Tuesday boxes close Sunday 18:00, Thursday close Tuesday 12:00,
     Saturday close Thursday 18:00. Changes after cutoff apply to the following week.'
-  params:
-    tuesday_cutoff: Sunday 18:00 Irish time
-    thursday_cutoff: Tuesday 18:00 Irish time
-    saturday_cutoff: Thursday 18:00 Irish time
+  params: {}
   source:
-    person: declan
-    question_id: q32
-    quote: 'Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday
-      boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following
-      week.'
+    person: change order
+    question_id: larkspur-change-1
+    quote: Thursday's packing cutoff moves to Tuesday 12:00
   default: false
   reason: null
 - id: R8
@@ -119,14 +115,86 @@ rules:
   default: false
   reason: null
 money:
+- rule_id: R2
+  kind: flat_fee
+  value: 0
+  value_to: null
+  unit: cents
+  condition: missing item
+  outcome: refund to card at the meal's price
+  step: 1
+- rule_id: R3
+  kind: flat_fee
+  value: 0
+  value_to: null
+  unit: cents
+  condition: spoiled item with photo
+  outcome: refund to card instead of store credit
+  step: 2
+- rule_id: R3
+  kind: flat_fee
+  value: 0
+  value_to: null
+  unit: cents
+  condition: spoiled item without photo
+  outcome: request photo and issue no money
+  step: 3
+- rule_id: R4
+  kind: approval_above
+  value: 2000
+  value_to: null
+  unit: cents
+  condition: missing item refund
+  outcome: 'Aoife''s approval in #accounts before funds are disbursed'
+  step: 4
 - rule_id: R4
   kind: approval_above
   value: 30000
   value_to: null
   unit: cents
-  condition: refund disbursement
-  outcome: 'require approval in #accounts'
-  step: 1
+  condition: refund
+  outcome: 'approval in #accounts before funds are disbursed'
+  step: 4
+- rule_id: R5
+  kind: approval_above
+  value: 0
+  value_to: null
+  unit: cents
+  condition: office order
+  outcome: 'approval in #office-orders first'
+  step: 5
+- rule_id: R7
+  kind: window
+  value: 0
+  value_to: 6
+  unit: days
+  condition: Tuesday boxes
+  outcome: close Sunday 18:00
+  step: 6
+- rule_id: R7
+  kind: window
+  value: 2
+  value_to: 6
+  unit: days
+  condition: Thursday boxes
+  outcome: close Tuesday 12:00
+  step: 6
+- rule_id: R7
+  kind: window
+  value: 4
+  value_to: 6
+  unit: days
+  condition: Saturday boxes
+  outcome: close Thursday 18:00
+  step: 6
+- rule_id: R9
+  kind: window
+  value: 0
+  value_to: 6
+  unit: days
+  condition: last week's packing report
+  outcome: kitchen_file_packing_report
+  step: 7
 services:
 - name: payment_gateway
   used_for: Refunding missing items to the customer card
@@ -141,38 +209,44 @@ services:
 - name: kitchen_file_packing_report
   used_for: Generating the weekly packing report covering skips, pauses, and swaps per delivery day
 decisions:
-- decision: Determine whether to refund missing item to card
-  reason: Missing items must be refunded to the card at the meal's price
-  rule_ids:
-  - R2
-- decision: Determine whether to issue store credit or request a photo for spoiled items
-  reason: Spoiled items receive store credit only when a photo is provided; otherwise, request a photo
-    and issue no credit
-  rule_ids:
-  - R3
-- decision: Check if refund requires accounts approval
-  reason: 'Refunds of €300.00 or more require approval in #accounts before disbursement'
-  rule_ids:
-  - R4
-- decision: Check if refund or change requires office orders approval
-  reason: 'Customer IDs starting with office- require approval in #office-orders prior to any refund or
-    change'
-  rule_ids:
-  - R5
-- decision: Determine whether to permit or reject a meal swap based on allergen profile
-  reason: Meals containing declared allergens cannot be swapped in; if the only swap does, reject and
-    notify customer
-  rule_ids:
-  - R6
-- decision: Determine target delivery week for requested change based on packing cutoff time
-  reason: Changes submitted after the packing cutoff apply to the following week instead of the current
-    week
+- decision: Which delivery day does a change apply to?
+  reason: Packing cutoffs in Irish time determine whether a change affects the current week or the following
+    week.
   rule_ids:
   - R7
-- decision: Determine whether to merge an incoming ticket into an existing complaint
-  reason: A second complaint about the same box must be merged into the first ticket to act once
+- decision: Should a spoiled item be refunded to card, store credited, or no money issued?
+  reason: Photo evidence determines whether money is issued and how.
+  rule_ids:
+  - R2
+  - R3
+- decision: Does a refund need approval before funds are disbursed?
+  reason: Amount thresholds and office order status require approval in specific channels.
+  rule_ids:
+  - R4
+  - R5
+- decision: Can the requested meal swap proceed?
+  reason: Never swap into a meal containing a declared allergen; refuse and notify if the only swap does.
+  rule_ids:
+  - R6
+- decision: Are two tickets about the same box merged?
+  reason: Second complaint about the same box should be merged into the first and acted on once.
   rule_ids:
   - R8
+- decision: When is the kitchen packing report generated?
+  reason: Scheduled weekly run covering last week's packing report.
+  rule_ids:
+  - R9
+- decision: How are replies formatted?
+  reason: Customer replies must be short, warm, and signed.
+  rule_ids:
+  - R10
+- decision: 'Where the words of R2, R4, R7 give more than an older cap on what may be paid back, the newer
+    words win: an amount such as a bonus is added in full, not cut to the older cap'
+  reason: The client's latest explicit words are followed (D39).
+  rule_ids:
+  - R2
+  - R4
+  - R7
 success:
 - measure: Customer resolution timeframe
   target: same day
