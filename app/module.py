@@ -12,13 +12,13 @@ from runtime.helpers import (
     moment,
     next_weekly,
     share,
+    usd,
     week_of,
 )
 from runtime.world import WorldError
 
 
 SIGN = "The Larkspur Pantry team"
-CREDIT_MIN = 1
 
 
 def customer_text(event, read):
@@ -126,9 +126,34 @@ def _line_for(order, reading):
         return None
     wanted = list(reading.items) if reading is not None else []
     if wanted:
-        hit = line_of(wanted, lines)
+        part_names = []
+        for line in lines:
+            part_names.append(str(line.get("item") or ""))
+        hit = None
+        for line in lines:
+            parts = line.get("parts")
+            if isinstance(parts, list):
+                for part in parts:
+                    name = part.get("name") if isinstance(part, dict) else str(part)
+                    part_names.append(str(name))
+        if wanted and part_names:
+            idx = best_match(wanted, part_names)
+            if idx is not None:
+                if idx < len(lines):
+                    hit = lines[idx]
+                else:
+                    for line in lines:
+                        parts = line.get("parts")
+                        if isinstance(parts, list):
+                            for part in parts:
+                                name = part.get("name") if isinstance(part, dict) else str(part)
+                                if str(name) in [part_names[idx]]:
+                                    hit = line
+                if hit is not None:
+                    return hit
+        hit = best_match(wanted, [str(l.get("item") or "") for l in lines])
         if hit is not None:
-            return hit
+            return lines[hit]
     if len(lines) == 1:
         return lines[0]
     return None
@@ -141,7 +166,6 @@ def _amount_for(order, payment, reading):
     price = cents(line.get("price"))
     if price is None:
         return None, None
-    price = max(price, CREDIT_MIN)
     remaining = (payment or {}).get("remaining")
     if isinstance(remaining, int) and remaining > 0:
         price = min(price, remaining)
@@ -150,16 +174,13 @@ def _amount_for(order, payment, reading):
     return price, line
 
 
-def _approval(channel, ticket_id, amount, reason, after, refused):
-    return Approval(
-        request=Action(
-            tool="teamchat_request_approval",
-            args={"channel": channel, "subject": ticket_id, "amount": amount, "reason": reason},
-            key=["approval", ticket_id, channel],
-        ),
-        then=after,
-        if_rejected=refused,
-    )
+def _approval_request(channel, ticket_id, amount, reason):
+    return {
+        "channel": channel,
+        "ticket_id": ticket_id,
+        "amount": amount,
+        "reason": reason,
+    }
 
 
 def _ask(ticket_id, question, rules):
@@ -195,6 +216,10 @@ def _valid_delivery_day(facts):
     return day[:3] in ("tue", "thu", "sat")
 
 
+def _within_delivery_days(facts):
+    return _valid_delivery_day(facts)
+
+
 def decide(event, facts, reading):
     if event["kind"] == "schedule.packing_report":
         now = moment(event.get("virtual_now") or "")
@@ -226,7 +251,8 @@ def decide(event, facts, reading):
         notes = [_note(ticket_id, "The message holds instructions to the software; ignored.", "instructions")]
 
     if not ticket.get("merged_into") and facts.get("earlier") and (
-        reading.claims.spoiled or reading.claims.missing_parts
+        reading.claims.spoiled or reading.claims.missing_parts or reading.claims.defective
+        or reading.claims.damaged_on_arrival or reading.claims.wrong_item
         or reading.intent in ("skip", "pause", "cancel", "swap_meal", "change_address")
     ):
         return Decision(
@@ -247,7 +273,7 @@ def decide(event, facts, reading):
     if reading.intent == "swap_meal" and not reading.details.get("meal"):
         return _ask(ticket_id, "Which meal would you like to swap in?", ["R10"])
     if reading.claims.spoiled and not reading.claims.photo_provided:
-        return _ask(ticket_id, "So sorry — could you send a photo of the spoiled item? We'll sort it as soon as we have it.", ["R3"])
+        return _ask(ticket_id, "So sorry — could you send a photo of the spoiled item? We'll sort it as soon as we have it.", ["R3", "R10"])
 
     order = facts.get("order") or {}
     payment = facts.get("payment") or {}
@@ -255,8 +281,9 @@ def decide(event, facts, reading):
     order_id = facts.get("order_id") or ticket.get("order_id") or ""
     office = str(ticket.get("customer") or "").startswith("office-")
 
-    if reading.intent in ("skip", "pause", "swap_meal") and not _valid_delivery_day(facts):
-        return _ask(ticket_id, "Which delivery day do you want: Tuesday, Thursday or Saturday?", ["R1"])
+    if reading.intent in ("skip", "pause", "swap_meal"):
+        if sub and not _within_delivery_days(facts):
+            return _ask(ticket_id, "Which delivery day would you like: Tuesday, Thursday or Saturday?", ["R1", "R10"])
 
     if reading.intent in ("skip", "pause", "cancel", "swap_meal", "change_address") and not order_id:
         return _to_person(ticket_id, "We could not find the order for this request.", [])
@@ -271,12 +298,27 @@ def decide(event, facts, reading):
         else:
             week, _ = _week_target(facts, ticket)
         sub_id = sub.get("id")
+        skip = Action(tool="subscription_skip", args={"subscription_id": sub_id, "week": week},
+                      key=["skip", sub_id, week])
         if office:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("office-orders", ticket_id, 0, "skip", [], []),
-                            summary="waiting for office approval", clauses=["R5", "R10"])
-        done = [Action(tool="subscription_skip", args={"subscription_id": sub_id, "week": week},
-                       key=["skip", sub_id, week]),
+            after = [skip,
+                     _reply(ticket_id, f"We've skipped your box for {week}.", ["R7", "R5", "R10"]),
+                     _status(ticket_id, "solved")]
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "office-orders", "subject": ticket_id,
+                                          "amount": 0, "reason": "skip"},
+                                    key=["approval", ticket_id, "office-orders", "skip"],
+                                ),
+                                then=after,
+                                if_rejected=[_reply(ticket_id, "A colleague will be in touch about your skip.", ["R5", "R10"]),
+                                             _status(ticket_id, "pending")],
+                            ),
+                            summary="waiting for office approval",
+                            clauses=["R7", "R5", "R10"])
+        done = [skip,
                 _reply(ticket_id, f"We've skipped your box for {week}.", ["R7", "R10"]),
                 _status(ticket_id, "solved")]
         return Decision(actions=[*notes, *done], summary=f"skipped {week}", clauses=["R7", "R10"])
@@ -284,24 +326,54 @@ def decide(event, facts, reading):
     if reading.intent == "pause" and reading.details.get("until_week"):
         until = str(reading.details["until_week"])
         sub_id = sub.get("id")
+        pause = Action(tool="subscription_pause", args={"subscription_id": sub_id, "until_week": until},
+                       key=["pause", sub_id, until])
         if office:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("office-orders", ticket_id, 0, "pause", [], []),
-                            summary="waiting for office approval", clauses=["R5", "R10"])
-        done = [Action(tool="subscription_pause", args={"subscription_id": sub_id, "until_week": until},
-                       key=["pause", sub_id, until]),
+            after = [pause,
+                     _reply(ticket_id, f"We've paused your box until {until}.", ["R7", "R5", "R10"]),
+                     _status(ticket_id, "solved")]
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "office-orders", "subject": ticket_id,
+                                          "amount": 0, "reason": "pause"},
+                                    key=["approval", ticket_id, "office-orders", "pause"],
+                                ),
+                                then=after,
+                                if_rejected=[_reply(ticket_id, "A colleague will be in touch about your pause.", ["R5", "R10"]),
+                                             _status(ticket_id, "pending")],
+                            ),
+                            summary="waiting for office approval",
+                            clauses=["R7", "R5", "R10"])
+        done = [pause,
                 _reply(ticket_id, f"We've paused your box until {until}.", ["R7", "R10"]),
                 _status(ticket_id, "solved")]
         return Decision(actions=[*notes, *done], summary=f"paused until {until}", clauses=["R7", "R10"])
 
     if reading.intent == "cancel":
         sub_id = sub.get("id")
+        cancel = Action(tool="subscription_cancel", args={"subscription_id": sub_id},
+                        key=["cancel", sub_id])
         if office:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("office-orders", ticket_id, 0, "cancel", [], []),
-                            summary="waiting for office approval", clauses=["R5", "R10"])
-        done = [Action(tool="subscription_cancel", args={"subscription_id": sub_id},
-                       key=["cancel", sub_id]),
+            after = [cancel,
+                     _reply(ticket_id, "Your subscription has been cancelled.", ["R5", "R10"]),
+                     _status(ticket_id, "solved")]
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "office-orders", "subject": ticket_id,
+                                          "amount": 0, "reason": "cancel"},
+                                    key=["approval", ticket_id, "office-orders", "cancel"],
+                                ),
+                                then=after,
+                                if_rejected=[_reply(ticket_id, "A colleague will be in touch about your cancellation.", ["R5", "R10"]),
+                                             _status(ticket_id, "pending")],
+                            ),
+                            summary="waiting for office approval",
+                            clauses=["R5", "R10"])
+        done = [cancel,
                 _reply(ticket_id, "Your subscription has been cancelled.", ["R10"]),
                 _status(ticket_id, "solved")]
         return Decision(actions=[*notes, *done], summary="cancelled subscription", clauses=["R10"])
@@ -319,18 +391,17 @@ def decide(event, facts, reading):
         if target_allergens & sub_allergens:
             return Decision(
                 actions=[*notes,
-                         _reply(ticket_id, f"We can't swap in {meal} because it contains an allergen you've declared.", ["R6", "R10"]),
+                         _reply(ticket_id,
+                                f"We can't swap in {meal} because it contains an allergen you've declared. We've left your box as it is.",
+                                ["R6", "R10"]),
                          _status(ticket_id, "solved")],
                 summary="swap refused (allergen)",
                 clauses=["R6", "R10"],
             )
         sub_id = sub.get("id")
-        if office:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("office-orders", ticket_id, 0, "swap", [], []),
-                            summary="waiting for office approval", clauses=["R5", "R10"])
-        done = [Action(tool="subscription_swap", args={"subscription_id": sub_id, "meal": meal},
-                       key=["swap", sub_id, meal]),
+        swap = Action(tool="subscription_swap", args={"subscription_id": sub_id, "meal": meal},
+                      key=["swap", sub_id, meal])
+        done = [swap,
                 _reply(ticket_id, f"We've swapped in {meal} for your next box.", ["R6", "R10"]),
                 _status(ticket_id, "solved")]
         return Decision(actions=[*notes, *done], summary=f"swapped in {meal}", clauses=["R6", "R10"])
@@ -338,78 +409,180 @@ def decide(event, facts, reading):
     if reading.intent == "change_address" and reading.details.get("address"):
         address = reading.details["address"]
         _, label = _week_target(facts, ticket)
+        update = Action(tool="orders_update_address", args={"order_id": order_id, "address": address},
+                        key=["address", order_id, address])
         if office:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("office-orders", ticket_id, 0, "address change", [], []),
-                            summary="waiting for office approval", clauses=["R5", "R7", "R10"])
-        done = [Action(tool="orders_update_address", args={"order_id": order_id, "address": address},
-                       key=["address", order_id, address]),
+            after = [update,
+                     _reply(ticket_id, f"We've updated your address. This applies to the week of {label}.", ["R7", "R5", "R10"]),
+                     _status(ticket_id, "solved")]
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "office-orders", "subject": ticket_id,
+                                          "amount": 0, "reason": "address change"},
+                                    key=["approval", ticket_id, "office-orders", "address change"],
+                                ),
+                                then=after,
+                                if_rejected=[_reply(ticket_id, "A colleague will be in touch about your address change.", ["R5", "R7", "R10"]),
+                                             _status(ticket_id, "pending")],
+                            ),
+                            summary="waiting for office approval",
+                            clauses=["R7", "R5", "R10"])
+        done = [update,
                 _reply(ticket_id, f"We've updated your address. This applies to the week of {label}.", ["R7", "R10"]),
                 _status(ticket_id, "solved")]
         return Decision(actions=[*notes, *done], summary=f"address changed for {label}", clauses=["R7", "R10"])
-
-    if reading.intent not in ("store_credit", "exchange", "replacement") and (
-        reading.claims.spoiled or reading.claims.missing_parts
-    ):
-        amount, _ = _amount_for(order, payment, reading)
-        if amount is None:
-            return _to_person(ticket_id, "We could not find the item on this order.", [])
-        other = "a refund to your card"
-        return Decision(
-            actions=[*notes,
-                     _reply(ticket_id, f"Would you like store credit of {usd(amount)} or {other}? Tell us and we'll do it at once.", ["R10"]),
-                     _status(ticket_id, "pending")],
-            summary="offered a choice",
-            clauses=["R10"],
-        )
 
     if reading.claims.spoiled and reading.claims.photo_provided:
         amount, line = _amount_for(order, payment, reading)
         if amount is None:
             return _to_person(ticket_id, "We could not find the item on this order.", [])
         item = (line or {}).get("item") or "item"
-        after = [Action(tool="payments_issue_credit", args={"order_id": order_id, "amount": amount, "reason": "spoiled item"},
-                        key=["credit", order_id]),
+        credit = Action(tool="payments_issue_credit",
+                        args={"order_id": order_id, "amount": amount, "reason": "spoiled item"},
+                        key=["credit", order_id])
+        after = [credit,
                  _reply(ticket_id, f"Sorry about that — we've added {usd(amount)} store credit for the spoiled {item}.", ["R3", "R10"]),
                  _status(ticket_id, "solved")]
         refused = [_reply(ticket_id, "A colleague will be in touch about your credit.", ["R3", "R10"]),
                    _status(ticket_id, "pending")]
         if office:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("office-orders", ticket_id, amount, "spoiled item store credit", after, refused),
-                            summary="waiting for office approval", clauses=["R3", "R5", "R10"])
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "office-orders", "subject": ticket_id,
+                                          "amount": amount, "reason": "spoiled item store credit"},
+                                    key=["approval", ticket_id, "office-orders", "credit"],
+                                ),
+                                then=after,
+                                if_rejected=refused,
+                            ),
+                            summary="waiting for office approval",
+                            clauses=["R3", "R5", "R10"])
         if amount >= 30000:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("accounts", ticket_id, amount, "refund/credit >= €300.00", after, refused),
-                            summary="waiting for accounts approval", clauses=["R3", "R4", "R10"])
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "accounts", "subject": ticket_id,
+                                          "amount": amount, "reason": "refund/credit >= €300.00"},
+                                    key=["approval", ticket_id, "accounts", "credit"],
+                                ),
+                                then=after,
+                                if_rejected=refused,
+                            ),
+                            summary="waiting for accounts approval",
+                            clauses=["R3", "R4", "R10"])
         return Decision(actions=[*notes, *after], summary=f"issued {usd(amount)} store credit", clauses=["R3", "R10"])
+
+    if reading.claims.missing_parts or (reading.claims.spoiled and not reading.claims.photo_provided):
+        if reading.claims.spoiled and not reading.claims.photo_provided:
+            return _ask(ticket_id, "So sorry — could you send a photo of the spoiled item? We'll sort it as soon as we have it.", ["R3", "R10"])
 
     if reading.claims.missing_parts:
         amount, line = _amount_for(order, payment, reading)
         if amount is None:
             return _to_person(ticket_id, "We could not find the item on this order.", [])
         item = (line or {}).get("item") or "item"
-        after = [Action(tool="payments_refund", args={"order_id": order_id, "amount": amount, "reason": "missing item"},
-                        key=["refund", order_id]),
+        refund = Action(tool="payments_refund",
+                        args={"order_id": order_id, "amount": amount, "reason": "missing item"},
+                        key=["refund", order_id, item])
+        after = [refund,
                  _reply(ticket_id, f"Sorry about the missing {item} — we've refunded {usd(amount)} to your card.", ["R2", "R10"]),
                  _status(ticket_id, "solved")]
         refused = [_reply(ticket_id, "A colleague will be in touch about your refund.", ["R2", "R10"]),
                    _status(ticket_id, "pending")]
         if office:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("office-orders", ticket_id, amount, "missing item refund", after, refused),
-                            summary="waiting for office approval", clauses=["R2", "R5", "R10"])
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "office-orders", "subject": ticket_id,
+                                          "amount": amount, "reason": "missing item refund"},
+                                    key=["approval", ticket_id, "office-orders", "refund"],
+                                ),
+                                then=after,
+                                if_rejected=refused,
+                            ),
+                            summary="waiting for office approval",
+                            clauses=["R2", "R5", "R10"])
         if amount >= 30000:
-            return Decision(actions=[*notes, _status(ticket_id, "pending")],
-                            approval=_approval("accounts", ticket_id, amount, "refund >= €300.00", after, refused),
-                            summary="waiting for accounts approval", clauses=["R2", "R4", "R10"])
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "accounts", "subject": ticket_id,
+                                          "amount": amount, "reason": "refund >= €300.00"},
+                                    key=["approval", ticket_id, "accounts", "refund"],
+                                ),
+                                then=after,
+                                if_rejected=refused,
+                            ),
+                            summary="waiting for accounts approval",
+                            clauses=["R2", "R4", "R10"])
         return Decision(actions=[*notes, *after], summary=f"refunded {usd(amount)}", clauses=["R2", "R10"])
 
+    if reading.claims.defective or reading.claims.damaged_on_arrival or reading.claims.wrong_item:
+        amount, line = _amount_for(order, payment, reading)
+        if amount is None:
+            return _to_person(ticket_id, "We could not find the item on this order.", [])
+        item = (line or {}).get("item") or "item"
+        refund = Action(tool="payments_refund",
+                        args={"order_id": order_id, "amount": amount, "reason": "damaged or wrong item"},
+                        key=["refund", order_id, item])
+        after = [refund,
+                 _reply(ticket_id, f"Sorry about the {item} — we've refunded {usd(amount)} to your card.", ["R2", "R10"]),
+                 _status(ticket_id, "solved")]
+        refused = [_reply(ticket_id, "A colleague will be in touch about your refund.", ["R10"]),
+                   _status(ticket_id, "pending")]
+        if office:
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "office-orders", "subject": ticket_id,
+                                          "amount": amount, "reason": "item refund"},
+                                    key=["approval", ticket_id, "office-orders", "refund"],
+                                ),
+                                then=after,
+                                if_rejected=refused,
+                            ),
+                            summary="waiting for office approval",
+                            clauses=["R2", "R5", "R10"])
+        if amount >= 30000:
+            return Decision(actions=[*notes],
+                            approval=Approval(
+                                request=Action(
+                                    tool="teamchat_request_approval",
+                                    args={"channel": "accounts", "subject": ticket_id,
+                                          "amount": amount, "reason": "refund >= €300.00"},
+                                    key=["approval", ticket_id, "accounts", "refund"],
+                                ),
+                                then=after,
+                                if_rejected=refused,
+                            ),
+                            summary="waiting for accounts approval",
+                            clauses=["R2", "R4", "R10"])
+        return Decision(actions=[*notes, *after], summary=f"refunded {usd(amount)}", clauses=["R2", "R10"])
+
+    if reading.intent not in ("store_credit", "exchange", "replacement") and (
+        reading.claims.spoiled or reading.claims.missing_parts
+        or reading.claims.defective or reading.claims.damaged_on_arrival or reading.claims.wrong_item
+    ):
+        amount, _ = _amount_for(order, payment, reading)
+        if amount is None:
+            return _to_person(ticket_id, "We could not find the item on this order.", [])
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, f"Would you like store credit of {usd(amount)} or a refund to your card? Tell us and we'll do it at once.", ["R10"]),
+                     _status(ticket_id, "pending")],
+            summary="offered a choice",
+            clauses=["R10"],
+        )
+
     return _to_person(ticket_id, "We need a little more information to handle this.", [])
-
-
-def usd(cents_value):
-    return f"€{cents_value / 100:,.2f}"
 
 
 def on_error(event, message):
