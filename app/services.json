@@ -186,11 +186,11 @@
   "outputSchema": null,
   "example": {
    "cutoffs": {
-    "tue": "text",
-    "thu": "text",
-    "sat": "text"
+    "tue": "sun 18:00",
+    "thu": "tue 18:00",
+    "sat": "thu 18:00"
    },
-   "tz": "text"
+   "tz": "Europe/Dublin"
   }
  },
  {
@@ -255,19 +255,24 @@
   "outputSchema": null,
   "example": {
    "subscription": {
-    "id": "sub-101",
-    "customer": "cust-402",
+    "id": "sub-8921",
+    "customer": "cust-4021",
     "status": "active",
     "delivery_day": "Tuesday",
     "allergens": [
      "peanuts",
-     "dairy"
+     "gluten"
     ],
     "meals": [
-     "Thai Green Curry",
-     "Mushroom Risotto"
-    ],
-    "address": "14 Willow Court, Dublin 4"
+     {
+      "item": "Wild Mushroom Risotto",
+      "qty": 2
+     },
+     {
+      "item": "Lemon Herb Salmon",
+      "qty": 1
+     }
+    ]
    }
   },
   "guessed": true

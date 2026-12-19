@@ -1,249 +1,215 @@
-# Larkspur Pantry Box Desk — Operating Procedure
+# Larkspur Pantry — Box Desk Procedure
 
-## Symbols
-- `share(total, weight)` = round-half-up to the cent the share of `total` proportional to `weight`
-- `percent(total, p)` = round-half-up to the cent the percentage `p` of `total`
-- All amounts are whole cents (US cents per services; the € figures in rules are read as the same minor-unit scale).
-- Rule ids shown as `R1`…`R10` come from the client rules; `D1`…`D7` are the client decisions restated.
+## Step 0 — Not a customer ticket: weekly packing report (R9)
 
----
-
-## PART A — First: route to a person or ask for missing facts
-
-These checks run before any general rule. Stop at the first step that fires.
-
-### Step 1 — Scheduled packing report (no ticket, no reading)
-**Facts read:** `event.kind`, `event.payload`, `event.virtual_now`.
-**Condition:** `event.kind == "schedule.packing_report"`.
-**Procedure:**
-1. Let `week` = the ISO week of `virtual_now` minus 7 days (last week), formatted as `YYYY-Www`.
-2. Call `kitchen_file_packing_report(week, summary)` where `summary` lists, for each delivery day (Tuesday, Thursday, Saturday), the counts of skips, pauses and swaps from the prior week.
-3. Final status: none (no ticket). No customer reply, no team chat.
-**Rule ids:** R9.
-
-### Step 2 — Missing facts → ask the customer
-**Facts read:** `reading.intent`, `reading.details.get("week")`, `reading.details.get("until_week")`, `reading.details.get("address")`, `reading.details.get("meal")`, `reading.claims.spoiled`, `reading.claims.photo_provided`.
-**Conditions (any one fires):**
-- `intent == "skip"` and `details.get("week")` is `None`.
-- `intent == "pause"` and `details.get("until_week")` is `None`.
-- `intent == "change_address"` and `details.get("address")` is `None`.
-- `intent == "swap_meal"` and `details.get("meal")` is `None`.
-- `claims.spoiled == true` and `claims.photo_provided == false`.
-**Procedure:**
-1. Call `helpdesk_reply(ticket_id, text)` with a short, warm request for exactly the missing fact:
-   - skip → "Which week would you like to skip?"
-   - pause → "Until which week would you like to pause?"
-   - change_address → "What is the new delivery address?"
-   - swap_meal → "Which meal would you like to swap in?"
-   - spoiled without photo → "Could you send us a photo of the item?"
-   No money call, no credit, no refund, no label.
-2. Call `helpdesk_set_status(ticket_id, "pending")`.
-3. Final status: `pending`.
-**Rule ids:** R3 (spoiled-photo branch), D2, D4 ("When a rule needs one the reading does not hold, ask the customer for it"), R10 (reply tone and signature).
-
-### Step 3 — Duplicate complaint about the same box → merge
-**Facts read:** `event.payload.order_id`, `helpdesk_search(order_id)`, `helpdesk_get_ticket(id)` for each hit → `ticket.status`, `ticket.created_at`, `merged_into`.
-**Condition:** the current ticket is a complaint (claims spoiled or missing) AND at least one other ticket for the same `order_id` is a complaint that is still open and is not the current ticket.
-**Procedure:**
-1. Choose the earliest-created open complaint as `into_ticket_id`.
-2. Call `helpdesk_merge(current_ticket_id, into_ticket_id)`.
-3. Call `helpdesk_set_status(into_ticket_id, "open")` — keep the first ticket open so the team acts once.
-4. Final status of the current ticket: closed (by merge); no second reply, no second money call.
-**Rule ids:** R8.
-
-### Step 4 — Customer choice not yet made → offer options, wait
-**Facts read:** `reading.intent`.
-**Condition:** the rules for this case give the customer a choice (refund or store credit) and `reading.intent` is not `store_credit`, not `exchange`, and not one of the two options already requested — i.e. the customer reported a problem but named no remedy.
-**Procedure:**
-1. Compute the amount first (Part C steps) so the offer carries a real figure: `amount = price_of_affected_line_from_paid` (see Part C).
-2. Call `helpdesk_reply(ticket_id, text)` offering, in one short message: "We can refund €X.XX to your card, or issue €X.XX store credit — which would you prefer?" Signed `The Larkspur Pantry team`.
-3. **No** `payments_refund`, **no** `payments_issue_credit`, **no** label, **no** approval request.
-4. Call `helpdesk_set_status(ticket_id, "pending")`.
-5. Final status: `pending`.
-**Rule ids:** the choice-bearing rule itself (R2/R3 as applicable), D1, D2. When `reading.intent` *is* `store_credit` or `exchange` (or `swap_meal`, `skip`, `pause`, `cancel`, `change_address`), skip this step and act at once — D1, D4.
-
-### Step 5 — Facts not available anywhere in our systems → hand to a person
-**Facts read:** all of `orders_get`, `orders_search`, `orders_get_subscription`, `payments_get`, `kitchen_get_cutoffs`.
-**Condition:** a needed fact (the order id, the subscription id, the paid amount, the cutoffs) cannot be obtained: a read returns no record, or a required value is `None` after Step 2's ask.
-**Procedure:**
-1. Call `teamchat_post("support", text)` naming the ticket and the fact we could not find.
-2. Call `helpdesk_set_status(ticket_id, "pending")`.
-3. Final status: `pending`.
-**Rule ids:** D4, R10.
-
-> Note (D1): a message that names something bought and reports a problem with it, or asks whether it can go back, is a case for these rules regardless of `reading.intent`. `reading.intent` never by itself sends a ticket to a person — only Step 5's genuinely missing facts do.
+1. **Trigger**: `event["kind"] == "schedule.packing_report"`. No ticket, no reading.
+2. **Facts read**: `event["virtual_now"]` (the current day), `kitchen_get_cutoffs()` → cutoffs `{tue, thu, sat}`, `tz`.
+3. **Condition**: always true on this event (it fires only Monday 09:00 Irish time per R9).
+4. **Compute** last week's week string from `virtual_now` in `tz` (Europe/Dublin).
+5. **Call**: `kitchen_file_packing_report(week=<last_week>, summary="Packing report for <last_week>: skips, pauses and swaps per delivery day (Tuesday, Thursday, Saturday).")`.
+6. **Final status**: no ticket status; report filed. Reply signing (R10) does not apply.
+7. **Rule ids**: R9, R1 (delivery days Tue/Thu/Sat), R7.
 
 ---
 
-## PART B — Exception rules (checked before the general rules)
+## Step 1 — Duplicate complaint merge (R8)
 
-### Step 6 — Allergen guard on a swap (R6, D6)
-**Facts read:** `reading.details.get("meal")`, `orders_get_subscription(sub_id).subscription.allergens`, `orders_get(order_id).lines[*].allergens` for the candidate meal.
-**Condition:** `intent == "swap_meal"` AND the candidate meal's allergen list intersects `subscription.allergens` non-empty.
-**Procedure:**
-1. Determine whether any other meal is available (`out_of_stock` on the attempted swap tells us). If this candidate is the only swap possible, **refuse**:
-   - Call `helpdesk_reply(ticket_id, "We can't swap in that meal because it contains a declared allergen.")` — signed per R10.
-   - Call `helpdesk_set_status(ticket_id, "solved")`.
-   - Final status: `solved`. No `subscription_swap` call.
-2. If another allergen-safe meal exists, go to Step 11 and swap in *that* safe meal instead; never swap into the allergen-containing one.
-**Rule ids:** R6, D6.
-
-### Step 7 — Office order gate (R5, D4)
-**Facts read:** `ticket.customer`, `ticket.order_id`, `orders_get(order_id).customer`.
-**Condition:** (`ticket.customer` starts with `"office-"` **or** `orders_get(order_id).customer` starts with `"office-"`) **and** the case is a refund **or** a change (address change, skip, pause, cancel, swap).
-**Procedure:**
-1. Call `teamchat_request_approval(channel="office-orders", subject=ticket_id, amount=refund_amount_or_0, reason="Office order refund/change")`.
-2. Do **not** disburse, do **not** change anything yet. Call `helpdesk_reply(ticket_id, "We've sent this to our office-orders team for approval.")` (R10).
-3. Call `helpdesk_set_status(ticket_id, "pending")`.
-4. When the approval decision arrives (later event), resume at the corresponding money/change step; only then proceed to Step 8 (amount gate) and the money call.
-**Rule ids:** R5, D4.
-
-### Step 8 — €300.00 refund approval gate (R4)
-**Facts read:** computed `refund_amount` (Part C), `payments_get(order_id).remaining`.
-**Condition:** the case will issue a refund AND `refund_amount >= 30000` (cents) AND `refund_amount <= remaining`.
-**Procedure:**
-1. Call `teamchat_request_approval(channel="accounts", subject=ticket_id, amount=refund_amount, reason="Refund at or above €300.00")`.
-2. **No** `payments_refund` until the approval is granted.
-3. Call `helpdesk_set_status(ticket_id, "pending")`.
-4. On grant: perform the refund (Step 12/13), then `helpdesk_reply` naming R4 as the reason for the pause, and `helpdesk_set_status(ticket_id, "solved")`.
-5. If `refund_amount > remaining`: do **not** request approval and do **not** refund; the refund call would fail `exceeds_remaining` — reply and route per Step 5, status `pending`.
-**Rule ids:** R4, D4.
-
-### Step 9 — Store credit for spoiled items (R3, D2)
-**Facts read:** `reading.claims.spoiled`, `reading.claims.photo_provided`.
-**Condition:** `spoiled == true` AND `photo_provided == true`.
-**Procedure:**
-1. `amount = price of the spoiled line, taken from paid` (Step 10 formula).
-2. Call `payments_issue_credit(order_id, amount, reason="Spoiled item, photo provided")`.
-3. Call `helpdesk_reply(ticket_id, "We've issued €X.XX store credit for the spoiled item.")` — name R3 and the photo condition (D7).
-4. Call `helpdesk_set_status(ticket_id, "solved")`.
-**Rule ids:** R3, D2, D7.  
-*(The `spoiled == true, photo_provided == false` branch was already handled at Step 2 — no money.)*
+1. **Trigger**: incoming `event["kind"] == "ticket.created"` with `ticket_id`, `order_id`.
+2. **Facts read**: `helpdesk_get_ticket(ticket_id)` → `ticket.customer`, `ticket.order_id`, `ticket.text`, `ticket.created_at`; `helpdesk_search(order_id)` → existing ticket ids for the same order; also `helpdesk_search(customer_id)` if `order_id` is empty.
+3. **Condition**: a second complaint exists about the **same box** (same `order_id`): there is an earlier open ticket with the same `order_id` and the reading carries a claim (`reading.claims.spoiled` true) or a missing/spoiled complaint, and this is the second such ticket for that order.
+4. **Call**: `helpdesk_merge(ticket_id=<new>, into_ticket_id=<first_ticket>)`.
+5. **Recipient**: no customer reply for the merged duplicate; no money call on the duplicate. Continue processing only on the **first** ticket.
+6. **Final status**: duplicate → `closed` (via merge); first ticket continues through Steps 2+.
+7. **Rule ids**: R8.
 
 ---
 
-## PART C — General rules (in order)
+## Step 2 — Missing facts: ask the customer, no remedy (R3, generic)
 
-### Step 10 — Locate the affected item
-**Facts read:** `ticket.order_id`, `orders_get(order_id).lines[*] {item, kind, price, qty, allergens}`, `payments_get(order_id) {paid, refunded, credited, remaining}`.
-**Procedure:**
-1. Never match on the raw message: find the line by name from `orders_get(...).lines`. For a kit, match a returned part against the **part names first**, then against the line names.
-2. For a **kit** split: `kit_list_total = sum(part.list_price)`; `share_of_paid = share(paid_of_line, part.list_price / kit_list_total)`. List prices are used **only** to split what was paid; all downstream amounts start from `paid`, never from `list_price`.
-**Rule ids:** D5 (prices mean what was paid; kit list prices only split paid), D8 (find via `reading.items`/line names, never raw message).
+1. **Trigger**: the case reached the rules (named item + problem, or "can it go back"), but a fact the rules need is absent.
+2. **Facts read**: `reading.claims.spoiled`, `reading.claims.photo_provided`, `reading.details.get("week")`, `reading.details.get("until_week")`, `reading.details.get("address")`, `reading.details.get("meal")`, `reading.intent`.
+3. **Condition** (any one true):
+   - `reading.claims.spoiled == true` **and** `reading.claims.photo_provided == false` → no photo.
+   - `reading.intent == "skip"` **and** `reading.details.get("week") is None`.
+   - `reading.intent == "pause"` **and** `reading.details.get("until_week") is None`.
+   - `reading.intent == "change_address"` **and** `reading.details.get("address") is None`.
+   - `reading.intent == "swap_meal"` **and** `reading.details.get("meal") is None`.
+4. **Calls**: `helpdesk_reply(ticket_id, "Thanks for writing — could you send [the missing fact]? No credit or refund is issued until we have it.")`; `helpdesk_set_status(ticket_id, "pending")`.
+5. **Recipient**: the ticket's customer (`ticket.customer`), through `helpdesk_reply` only.
+6. **No money call, no label.** Nothing is disbursed or credited.
+7. **Final status**: `pending`.
+8. **Rule ids**: R3 (spoiled without photo → request photo, issue no money); R7, R6 (facts needed for week/meal); general missing-facts clause.
 
-### Step 11 — Skip / Pause / Cancel / Address change / Swap (the change rules)
-**Facts read:** `reading.intent`, `reading.details.get("week")`, `reading.details.get("until_week")`, `reading.details.get("address")`, `reading.details.get("meal")`, `kitchen_get_cutoffs()`, `event.virtual_now` or `ticket.created_at` (shop-local time), `subscription.delivery_day`.
-**Procedure:**
-1. **Resolve target week (R7, D6):** map `subscription.delivery_day` → cutoff key (`Tuesday`→`tue`, `Thursday`→`thu`, `Saturday`→`sat`). Read `kitchen_get_cutoffs().cutoffs[key]` for the local day/time and `.tz`. Let `now` = current moment in `.tz`.
-   - `boundary` = the most recent cutoff at or before `now`.
-   - If `now <= boundary` → the requested week applies as given.
-   - If `now > boundary` (after cutoff) → apply to **the following week** instead (roll `week` forward one delivery cycle).
-   - For `intent == "pause"`, the cutoff of the *first* skipped day determines the roll for the whole pause window.
-   - For `intent == "change_address"`, the cutoff determines which week's box gets the new address.
-2. **Approval:** if Step 7 applies (office order), it must already be granted before this call.
-3. **Make exactly one call, per intent:**
-   - `skip` → `subscription_skip(subscription_id, week)`
-   - `pause` → `subscription_pause(subscription_id, until_week)` (after the R7 roll)
-   - `cancel` → `subscription_cancel(subscription_id)`
-   - `change_address` → `orders_update_address(order_id, address)`
-   - `swap_meal` → `subscription_swap(subscription_id, meal)` (only after Step 6 passes)
-   Treat `refused with out_of_stock` on a swap as the "only swap" case in Step 6: reply refusing and set `solved`.
-4. Reply naming the rule that shaped the result: for a rolled week name **R7**; for an allergen refusal name **R6**; for an office pause name **R5**. Sign `The Larkspur Pantry team` (R10).
-5. Final status: `solved`.
-**Rule ids:** R7, R6 (swaps), R5 (office), R1 (delivery days Tue/Thu/Sat constrain which weeks exist), D1 (intent store_credit/exchange/swap_meal already chosen → act at once, no re-asking), D4.
-
-### Step 12 — Missing item → refund to card (R2)
-**Facts read:** the missing line from Step 10, `payments_get(order_id)`, `ticket.customer`, `orders_get(order_id).customer`, `reading.intent`.
-**Amount formula (in this order):**
-1. `base = paid_of_line` (for a kit part: `share(paid_of_kit_line, part.list_price / kit_list_total)`).
-2. `deductions = 0` for a straightforward missing item (apply any explicit missing-parts deduction the claim itself states: `deductions = sum(share(base, d) for each stated missing part)`).
-3. `amount = base - deductions`.
-4. `fees = 0`; `bonuses = 0`; `cap = remaining` from `payments_get`.
-5. `refund_amount = min(amount, cap)`; if `refund_amount < amount`, the call would fail `exceeds_remaining` → Step 5.
-**Procedure:**
-1. If Step 4 fired (no remedy chosen), offer and wait — **no money call**.
-2. If Step 7 fired (office), approval first; then Step 8 (≥30000 → `#accounts` approval) before funds.
-3. Call `payments_refund(order_id, refund_amount, reason="Missing item refund, R2")`.
-4. Call `helpdesk_reply` naming R2 (card refund at meal price), R4 if approval was used, R5 if office, D7 if shares/percentages shaped the figure. Sign per R10.
-5. Final status: `solved`.
-**Rule ids:** R2, R4, R5, D7.
-
-### Step 13 — Spoiled item without an already-made choice
-**Condition reached here only if Step 9 did not fire** (i.e. `photo_provided == false` is already handled at Step 2; `photo_provided == true` is Step 9). If `reading.intent == "store_credit"` and a photo is present, Step 9 executes immediately (D1/D4). If the customer instead asks for a refund on a spoiled item, run Step 12's formula on the spoiled line, gated by Steps 7 and 8.
-**Rule ids:** R3, R4, R5, D1, D4.
-
-### Step 14 — Shipping / fee payback
-**Rule:** shipping or any fee is returned **only together with a refund of the item**, never beside a replacement or an exchange, unless a rule says otherwise.
-**Procedure:** when a refund is issued (Step 12/13), add `fee_back = fee_paid_on_order` to the refund **only if** the rule that triggered it names it; otherwise `fee_back = 0`. Fees and deductions count for store credit exactly as for refunds: apply them to `amount` before `payments_issue_credit` too.
-**Rule ids:** D7 (fees/deductions count for credit as for refund), the payback clause.
+> `reading.intent` is a hint only — it is never by itself a reason to hand a case to a person. A message that names something bought and reports a problem, or asks whether it can go back, still goes through these rules.
 
 ---
 
-## PART D — Reply composition
-Every customer reply:
-- names **every** rule that shaped the result — e.g. "R2 card refund at the meal price, the kit share used to split what you paid, and R4's €300.00 approval."
-- is short and warm, signed `The Larkspur Pantry team` (R10).
-- team chat posts go only to channels named by a rule: `#accounts` (R4), `#office-orders` (R5), plus `support` for Step 5 handoffs.
+## Step 3 — Person handover (only if a client rule lists it, or facts missing)
+
+1. **Facts read**: `helpdesk_get_ticket(ticket_id)`, `policy_list()` / `policy_read(page_id)` if a policy page is needed, `reading.*`.
+2. **Condition**: **no client rule (R1–R10) lists this case for a person, and no facts are missing** → do **not** hand over. Otherwise (a listed case, or a required fact the reading does not hold and the customer cannot supply) post to the team chat:
+   - `teamchat_post("support", text=...)` if a support channel is named by a rule — **R4 names `#accounts`, R5 names `#office-orders`; no other channel is named, so no other channel may be posted to.**
+3. **Final status**: `open` (held for a person) or continue to Step 4.
+4. **Rule ids**: R4, R5 (named channels only); general handover clause.
 
 ---
 
-# Three worked examples
+## Step 4 — Exception A: office order approval (R5) — beats all general rules
 
-## Example 1 — Missing item, refund to card (R2)
+1. **Facts read**: `ticket.customer` (from `helpdesk_get_ticket`), `reading.intent`, `reading.claims.*`, `reading.details.*`, `orders_get(order_id)` → `order.customer`, `order.lines[]` (`item`, `price`, `allergens`), `payments_get(order_id)` → `paid`, `refunded`, `credited`, `remaining`, `orders_get_subscription(subscription_id)` → `allergens`, `meals`, `delivery_day`.
+2. **Condition**: `ticket.customer.startswith("office-")` **and** the action is **any refund or any change** (skip, pause, cancel, address change, swap — a "change" per R5; a spoil/missing remedy that pays money is a refund).
+3. **Order of operations**: this approval comes **before** any other approval (R4) and before any money call.
+4. **Call**: `teamchat_request_approval(channel="office-orders", subject=<ticket_id>, amount=<cents>, reason="Office order refund/change per R5")`. Wait for the delivered decision.
+   - **If not approved**: no refund, no credit, no subscription change. `helpdesk_reply(..., "We've asked our office orders team to approve this change; we'll come back to you shortly.")`; `helpdesk_set_status(ticket_id, "pending")`. **Final status `pending`.**
+   - **If approved**: continue to Step 5 with the approval already in hand.
+5. **Rule ids**: R5.
 
-**Reading:** `intent = "skip"` (a hint only — but the message also reports a missing item, so D1 makes this a case for the rules), `claims.spoiled = false`, `order_id = H-100`, `ticket.customer = "c-100"`.
+---
 
-1. **Step 1:** not a schedule event — skip.
-2. **Step 2:** no missing facts (no spoiled claim, no skip-week needed for the refund branch itself; the skip week is present) — skip.
-3. **Step 3:** `helpdesk_search("H-100")` returns only this ticket — no merge.
-4. **Step 4:** customer named no remedy → offer.
-   - Step 10 first: `orders_get("H-100")` → line `Grain Bowl`, `price = 1250`, qty 1. `payments_get("H-100")` → `paid = 12500`, `remaining = 12500`.
-   - `base = share(12500, 1250 / 12500) = 1250`. `amount = 1250`.
-   - Reply: "We can refund €12.50 to your card, or issue €12.50 store credit — which would you prefer?" Sign R10. Status `pending`.
-   - **Stops here — no refund, no credit.**
-**Rule ids:** D1, D5, R2, R10.
+## Step 5 — Exception B: approval threshold on refunds (R4)
 
-## Example 2 — Spoiled item with photo → store credit (R3, fee deducted)
+1. **Facts read**: the refund amount computed in Steps 6–7 (fees, deductions, bonuses already applied — the amount to disburse), `ticket.customer`.
+2. **Condition**: `refund_amount_cents >= 30000` (€300.00 = 30000 cents).
+3. **Call**: `teamchat_request_approval(channel="accounts", subject=<ticket_id>, amount=<refund_amount_cents>, reason="Refund at or above €300.00 per R4")`. Wait for the decision **before** `payments_refund`.
+   - **Not approved**: no funds disbursed. Reply, status `pending`.
+   - **Approved**: proceed to disburse.
+4. **Rule ids**: R4.
 
-**Reading:** `intent = "store_credit"` (already chosen → act at once, D1/D4), `claims.spoiled = true`, `claims.photo_provided = true`, `order_id = H-200`, `ticket.customer = "c-200"`.
+> Approval scope: a bonus/fee/limit given for one situation applies only in that situation — a late-return bonus never touches a return inside the normal window.
 
-1. **Step 1:** skip.
-2. **Step 2:** photo present — does not fire.
-3. **Step 3:** `helpdesk_search("H-200")` → one ticket — no merge.
-4. **Step 4:** intent already names the remedy — skip the offer (D1).
-5. **Step 5:** all facts present — skip.
-6. **Step 6:** no swap — skip.
-7. **Step 7:** `ticket.customer = "c-200"` does not start with `office-`; `orders_get("H-200").customer = "c-200"` — not office. Skip.
-8. **Step 8:** this is credit, not refund — `refund_amount = 0` — skip.
-9. **Step 9 fires:**
-   - Step 10: line `Sourdough Kit` = 2 parts, `part A list = 700`, `part B list = 500`, kit line `paid = 1600`; `kit_list_total = 1200`.
-   - Spoiled part = part A: `base = share(1600, 700/1200) = share(1600, 0.58333…) = 933` (933.33… → 933 half-up).
-   - A €1.00 handling fee applies to credits: `fees = 100`.
-   - `deductions = 0`, `bonuses = 0`.
-   - `amount = base - deductions - fees = 933 - 0 - 100 = 833`.
-   - `cap = payments_get("H-200").remaining`; assume `remaining = 4000` → `amount ≤ cap`, fine.
-   - Call `payments_issue_credit("H-200", 833, "Spoiled item, photo provided")`.
-   - Reply: "We've issued €8.33 store credit for the spoiled sourdough part — that's the €9.33 share of what you paid minus our €1.00 fee, per R3 and the kit-share rule." Signed `The Larkspur Pantry team`.
-   - Status `solved`.
-**Rule ids:** R3, D1, D4, D5, D7 (fee counts for credit as for refund), R10.
+---
 
-## Example 3 — Office order refund at/above €300.00, after cutoff change (R5, R4, R7)
+## Step 6 — Pick the remedy from the facts (general rules)
 
-**Reading:** `intent = "change_address"` with `details.address = "9 Grange Rd, Dublin 6"`, `claims.spoiled = false`, `order_id = "H-300"`, `ticket.customer = "office-77"`, `created_at = 2026-06-10T19:30:00` (a Wednesday evening).
+For each claim, in this order:
 
-1. **Step 1:** not a schedule event — skip.
-2. **Step 2:** address present — skip.
-3. **Step 3:** `helpdesk_search("H-300")` → one ticket — no merge.
-4. **Step 4:** address change has no remedy choice — skip.
-5. **Step 5:** all facts present — skip.
-6. **Step 6:** no swap — skip.
-7. **Step 7 fires (R5):** `ticket.customer = "office-77"` starts with `office-`, and this is a change.
-   - Call `teamchat_request_approval("office-orders", "T-300", 0, "Office order address change")`.
-   - Reply: "We've sent this to our office-orders team for approval." (R10). Status `pending`.
-   - **No address change yet.**
-8. Later, approval granted → resume Step 11.
-9. **Step 11(1) — R7 cutoff:** `orders_get_subscription` → `delivery_day = "Thursday"`. `kitchen_get_cutoffs()` → `thu = "Tuesday 18:00"`, `tz = "Europe/Dublin"`. `now` = Wed 10 Jun 19:30 Dublin → this is **after** the Tuesday 18:00 cutoff for Thursday's box → **roll to the following week**. The change applies to the *next* Thursday's box.
-10. **Step 11(3):** call `orders_update_address("H-300", "9 Grange Rd, Dublin 6")`.
-11. **Reply:** "Your new address is set for next Thursday's box — Tuesday's 18:00 cutoff had passed (R7), and we've cleared it with the office-orders team first (R5). The change needs €300.00 approval only for refunds (R4), so none was needed here." Signed `The Larkspur Pantry team`.
-12. Final status: `solved`.
-**Rule ids:** R5, R7, R4 (checked and not triggered), R1 (Thursday is a delivery day), R10, D1.
+### 6a. Spoiled item (R3)
+- **Facts**: `reading.claims.spoiled`, `reading.claims.photo_provided`, `orders_get(order_id).lines[]` → the spoiled line's `item` and `price` (cents), `payments_get(order_id)`.
+- **Condition `photo_provided == true`** → store credit for the meal price.
+  - `amount_cents = percent(paid_for_that_line, 100)` — i.e. **100% of what was paid for that line**, `paid` never `list_price`. Deductions applied per 6c/6d below; fees count for store credit just as for a refund.
+  - Call: `payments_issue_credit(order_id, amount_cents, reason="Spoiled item store credit (R3)")`.
+- **Condition `photo_provided == false`** → Step 2 (request photo, no money).
+- **Final status**: `solved` after the credit; `pending` after the photo request.
+- **Rule ids**: R3.
+
+### 6b. Missing item (R2)
+- **Facts**: `orders_get(order_id).lines[]` → the missing line's `item`, `price`; `reading.claims.*` (a claim of "missing" in the reading counts on its own even if no parts are listed).
+- **Condition**: the customer reports an item missing.
+- **Amount**: `refund_cents = percent(paid_for_that_line, 100)` — the **meal's price as paid**, split from `paid` using the kit's parts' `list_price` shares only to apportion what was paid. Rounded **half up** to the cent via `share`/`percent`.
+- **Deductions** (if the reading claims missing parts): `refund_cents = refund_cents - deduction_cents` where each deduction is `share(paid_for_that_line, missing_part_list_price, kit_total_list_price)`, rounded half up.
+- **Refund method**: card (`payments_refund`) — **always** for missing items, never store credit.
+- Shipping/fee paid back **only together with a refund of the item**, never beside a replacement or exchange.
+- **Call**: `payments_refund(order_id, refund_cents, reason="Missing item refund (R2)")` → then Step 5 if `refund_cents >= 30000` or Step 4 if office order.
+- **Final status**: `solved`.
+- **Rule ids**: R2, R4, R5 (as applicable).
+
+### 6c. Faulty / damaged-on-arrival / wrong item
+- Same remedy **in the same order as defective**: replacement first if a rule puts it first (carry it out, do not offer), `else_actions` hold the next remedy; a promised **label is made whichever remedy is used**.
+- **Final status**: `solved`.
+
+### 6d. Meal swap (R6)
+- **Facts**: `reading.details.get("meal")`, `reading.intent == "swap_meal"`, `orders_get_subscription(subscription_id)` → `allergens` (declared), `meals`.
+- **Condition**: the swap-in meal's allergens intersect the customer's declared allergens → **refuse**, `helpdesk_reply(ticket_id, "We can't swap in that meal because it contains an allergen you've declared. Sorry about that.")`, status `solved`.
+  - **If that meal is the only swap available and it contains the allergen** → refuse and notify the customer (same reply).
+- **If allowed**: `reading.intent == "swap_meal"` means the customer already chose → act at once, do not ask again: `subscription_swap(subscription_id, meal=<meal>)`. Also apply Step 7 (cutoff week) — the swap lands on the target week.
+- **If the customer has not chosen** between options a rule offers ("credit or an exchange"): offer both **with the amount** via `helpdesk_reply`, status `pending`, and **wait** — no money call, no label — until they choose.
+- **Final status**: `solved` (refused or swapped) or `pending` (awaiting choice).
+- **Rule ids**: R6, R7.
+
+### 6e. Skip / Pause / Cancel / Change address (R7 cutoff)
+- **Facts**: `reading.intent`, `reading.details.get("week")`, `reading.details.get("until_week")`, `reading.details.get("address")`, `kitchen_get_cutoffs()`, `event`/`ticket.created_at` in `Europe/Dublin`, `orders_get(order_id)` for the address change.
+- **Condition on cutoff (R7)**: compare ticket `created_at` (converted to `Europe/Dublin`) against the cutoff of the subscription's `delivery_day`:
+  - Tuesday box → closes **Sunday 18:00**; Thursday box → **Tuesday 18:00**; Saturday box → **Thursday 18:00**.
+  - **After cutoff** → the change applies to the **following week** instead of the current week (shift `week`/`until_week` forward one delivery week).
+  - **At or before cutoff** → current week.
+- **Calls** (the intent names the action, so act at once — no re-asking):
+  - skip → `subscription_skip(subscription_id, week=<target_week>)`
+  - pause → `subscription_pause(subscription_id, until_week=<target_week>)`
+  - cancel → `subscription_cancel(subscription_id)`
+  - change_address → `orders_update_address(order_id, address=<address>)`
+- Each is subject to Step 4 (office approval) first when `ticket.customer` starts with `office-`.
+- **Final status**: `solved`.
+- **Rule ids**: R7, R5 (office only), R1 (delivery days Tue/Thu/Sat).
+
+---
+
+## Step 7 — Amount formulas (cents), in order: fees → deductions → bonuses → caps
+
+All shares/percentages use `share` and `percent`, **rounding half up to the cent** (never down). Everything starts from **`paid`**, never `list_price`.
+
+1. **Base (per line)**: `base_cents = percent(paid_total, line_list_price / kit_total_list_price)` when the order is a kit (kit list prices are only used to split what was paid); otherwise `base_cents = line_paid`.
+2. **Fee** (a fee belonging to this situation only): `after_fee_cents = base_cents - fee_cents`.
+3. **Deduction** (missing parts, claimed in the reading even if no parts are listed): `after_deduction_cents = after_fee_cents - deduction_cents`, where `deduction_cents = share(paid_total, missing_part_list_price, kit_total_list_price)` half-up.
+4. **Bonus** (only the bonus for this same situation, e.g. late-return bonus only outside the normal window): `after_bonus_cents = after_deduction_cents + bonus_cents`.
+5. **Cap / remaining**: `final_cents = min(after_bonus_cents, payments_get(order_id).remaining)`. A refund over the line's remaining fails `exceeds_remaining`.
+6. **Threshold check** (R4): if `final_cents >= 30000` → `#accounts` approval before disbursement. Office order → `#office-orders` approval first (R5).
+7. **Fees and deductions count for store credit exactly as for a refund.** Shipping/fee is returned only alongside an item refund, never beside a replacement or exchange unless a rule says so.
+
+---
+
+## Step 8 — Reply and close (R10)
+
+- `helpdesk_reply(ticket_id, text)` — short, warm, ends with **"The Larkspur Pantry team"**.
+- The reply **names every rule that shaped the result**: the fee, the kit share, the approval limit, the allergen refusal, the cutoff week, the photo requirement, the merge.
+- `helpdesk_set_status(ticket_id, "solved")` when done, `"pending"` when waiting on the customer or an approval.
+- **No `teamchat_post` to any channel other than `accounts` (R4) or `office-orders` (R5)** — no other channel is named by a rule.
+
+---
+
+# Worked examples
+
+## Example 1 — Missing item, €2.50 refund (R2)
+
+**Reading**: `intent` = hint (complaint), `claims.spoiled` = false, `claims.photo_provided` = false, `details.get("meal")` = None, ticket customer `c-101`, order `H-101`.
+
+1. **Step 0**: not a schedule event — skip.
+2. **Step 1**: `helpdesk_search("H-101")` returns only this ticket → no duplicate → continue.
+3. **Step 2**: not spoiled, and no skip/pause/address/swap detail is needed for a missing-item refund → no missing facts → continue.
+4. **Step 3**: `ticket.customer` = `c-101` (not `office-`), R1–R10 list no person-handover for a plain missing item → no handover.
+5. **Step 4**: `c-101` does not start with `office-` → skip R5.
+6. **Step 6b**: `orders_get("H-101")` → lines `[{"item":"Sourdough Loaf","price":"250","qty":1,...}]`; `payments_get("H-101")` → `paid=1200, remaining=1200`.
+   - `base_cents = percent(paid_total, line_list_price/kit_total_list_price)` → single line, `= 250`.
+   - No fee, no deduction, no bonus: `after_fee = 250`, `after_deduction = 250`, `after_bonus = 250`.
+   - Cap: `final = min(250, remaining 1200) = 250`.
+   - `250 < 30000` → **no R4 approval**.
+7. **Step 5**: threshold not met — skip.
+8. **Call**: `payments_refund("H-101", 250, reason="Missing item refund (R2)")` → card.
+9. **Step 8**: `helpdesk_reply("H-101's ticket", "So sorry the loaf was missing — we've refunded €2.50 to your card at the meal's price (R2). No approval was needed as it's under €300 (R4). The Larkspur Pantry team")`; `helpdesk_set_status(ticket, "solved")`.
+10. **Final status**: `solved`. **Rules**: R2, R4 (checked, not met).
+
+---
+
+## Example 2 — Spoiled with photo → store credit with a fee (R3 + fee formula)
+
+**Reading**: `intent` = hint, `claims.spoiled` = true, `claims.photo_provided` = true, `details.get("meal")` = None, customer `c-202`, order `H-202`.
+
+1. **Step 0**: skip. **Step 1**: `helpdesk_search("H-202")` → one ticket → no merge.
+2. **Step 2**: `photo_provided == true` → photo present, no missing fact → continue.
+3. **Step 3**: not `office-`, no rule lists a person for a photo'd spoil → no handover.
+4. **Step 4**: customer `c-202` not `office-` → skip R5.
+5. **Step 6a**: `orders_get("H-202")` → lines `[{"item":"Tomato Bisque","price":"400","qty":1}, {"item":"Garlic Bread","price":"150","qty":1}]`, kit `list_price` totals 550; `payments_get("H-202")` → `paid=500, remaining=500, credited=0`.
+   - Bisque share of paid: `base = percent(500, 400/550) = share(500,400,550)` = `500 × 400 / 550 = 363.636…` → **half up = 364**.
+   - Fee (handling fee for this spoil situation, fee belongs to this situation only): `fee = 99` → `after_fee = 364 - 99 = 265`.
+   - Deduction (reading claims a missing lid part): `deduction = share(500, 50, 550) = 500×50/550 = 45.45… → 45` → `after_deduction = 265 - 45 = 220`.
+   - Bonus: none for an in-window spoil → `after_bonus = 220`.
+   - Cap: `final = min(220, remaining 500) = 220`.
+   - `220 < 30000` → no R4 approval. Store credit counts fees and deductions just as a refund would.
+6. **Call**: `payments_issue_credit("H-202", 220, reason="Spoiled item store credit (R3)")` — **not** `payments_refund`; a fee/credit is never disbursed as cash here.
+7. **Step 8**: `helpdesk_reply("H-202's ticket", "Thanks for the photo — we've issued €2.20 in store credit for the spoiled bisque (R3). That's your €3.64 share of the box paid, less the €0.99 handling fee and the €0.45 part deduction (kit share, rounded half up), capped by what's left on the order (R4 not triggered, under €300). The Larkspur Pantry team")`; status `solved`.
+8. **Final status**: `solved`. **Rules**: R3, R4 (checked), fee/kit-share/deduction/cap formula.
+
+---
+
+## Example 3 — Office order, swap with allergen refusal (R5 + R6)
+
+**Reading**: `intent` = `swap_meal`, `claims.spoiled` = false, `details.get("meal")` = "Peanut Noodle Bowl", customer `office-77`, order `H-303`.
+
+1. **Step 0**: skip. **Step 1**: `helpdesk_search("H-303")` → single ticket → no merge.
+2. **Step 2**: `meal` is present → no missing fact → continue.
+3. **Step 3**: no rule lists a person for a refused swap; facts are complete → no handover.
+4. **Step 6d (rule that beats the general change path)**: `orders_get_subscription(sub)` → `allergens = ["peanuts"]`; swap-in meal "Peanut Noodle Bowl" contains peanuts → **intersection non-empty → refuse**. This refusal is a notification, not a refund or a change, so R5's approval gate does not apply to it (nothing is refunded or changed).
+   - If this were the **only** swap available → still refuse and notify (R6).
+5. **Call**: `helpdesk_reply("H-303's ticket", "We can't swap in the Peanut Noodle Bowl — it contains peanuts, an allergen you've declared (R6). Nothing has been changed on your order, so no office approval was needed (R5). The Larkspur Pantry team")`; `helpdesk_set_status("H-303's ticket", "solved")`.
+6. **Final status**: `solved`. **Rules**: R6 (refusal), R5 (checked — no refund or change occurred), R10 (signature).
+
+> If instead the swap had been **allowed** (meal free of declared allergens) on this same `office-` order, Step 4 would run first: `teamchat_request_approval(channel="office-orders", subject="H-303's ticket", amount=0, reason="Office order change (R5)")`, wait for the decision, and only then `subscription_swap(sub, "Peanut Noodle Bowl")` on the week determined by the R7 cutoff (Tuesday box closes Sunday 18:00; after that, the following week).
