@@ -177,6 +177,7 @@ def fetch(event, reading, read):
                 "ticket_id": tid,
                 "status": ot.get("status") or "",
                 "order_id": ot.get("order_id") or "",
+                "customer": ot.get("customer") or "",
                 "text": other.get("text") or ot.get("text") or "",
                 "merged_into": other.get("merged_into") or "",
                 "created_at": ot.get("created_at") or "",
@@ -302,16 +303,9 @@ def _merge_check(facts, reading, ticket_id, order_id):
         text = (dup.get("text") or "").lower()
         complained = any(w in text for w in ("spoiled", "missing", "broken", "damaged", "wrong", "bad", "mould", "mold"))
         if dup.get("status") in ("open", "pending", "solved") and same_box and complained:
-            return Decision(
-                actions=[
-                    Action(tool="helpdesk_merge",
-                           args={"ticket_id": ticket_id, "into_ticket_id": tid},
-                           key=["merge", ticket_id, tid]),
-                    _status(ticket_id, "closed"),
-                ],
-                summary=f"merged into {tid}",
-                clauses=["R8"],
-            )
+            return Action(tool="helpdesk_merge",
+                          args={"ticket_id": ticket_id, "into_ticket_id": tid},
+                          key=["merge", ticket_id, tid])
     return None
 
 
@@ -587,7 +581,75 @@ def _swap(ticket_id, reading, sub, order, facts, notes, target):
     )
 
 
-# ---------------------------------------------------------------- decide
+# ---------------------------------------------------------------- decisions
+
+def _packing_report(event, facts):
+    tz = facts.get("tz") or TZ
+    now = moment(event.get("virtual_now") or "2026-01-05T09:00:00+00:00", tz)
+    last = week_of(now, later=-1)
+    summary = (f"Packing report for {last}: skips, pauses and swaps per delivery day "
+               f"(Tuesday, Thursday, Saturday — R1).")
+    return Decision(
+        actions=[Action(tool="kitchen_file_packing_report",
+                        args={"week": last, "summary": summary},
+                        key=["packing_report", last])],
+        summary=f"filed packing report {last}",
+        clauses=["R9", "R1"],
+    )
+
+
+def _remedy(ticket_id, order_id, reading, order, payments, notes, customer, spoils_in_first, merge_action):
+    """The one remedy for this box, run once, on the ticket the case is acted on (R8: act once)."""
+    acts = [*notes]
+    if merge_action is not None:
+        acts.append(merge_action)
+
+    if spoils_in_first:
+        spoiled = bool(reading.claims.spoiled)
+        photo = bool(reading.claims.photo_provided)
+        if spoiled and not photo:
+            return Decision(
+                actions=[*acts,
+                         _reply(ticket_id, "Could you send a photo of the spoiled item? We can't issue store credit without one (R3)."),
+                         _status(ticket_id, "pending")],
+                summary="asked for a photo", clauses=["R3", "R10"],
+            )
+        if spoiled and photo:
+            result = _spoiled_credit(ticket_id, order_id, reading, order, payments, notes)
+            return _with_merge(result, acts)
+
+    if bool(reading.claims.damaged_on_arrival or reading.claims.wrong_item
+            or reading.claims.missing_parts) or (reading.items and not reading.claims.spoiled):
+        result = _missing_refund(ticket_id, order_id, reading, order, payments, notes)
+        return _with_merge(result, acts)
+
+    if reading.claims.spoiled:
+        result = _spoiled_credit(ticket_id, order_id, reading, order, payments, notes)
+        return _with_merge(result, acts)
+
+    return Decision(
+        actions=[*acts,
+                 _reply(ticket_id, "Thanks for writing — could you tell us a little more about what you need?"),
+                 _status(ticket_id, "pending")],
+        summary="asked for more detail", clauses=["R10"],
+    )
+
+
+def _with_merge(result, acts):
+    """Keep the merge/notes actions ahead of the remedy, and keep an approval intact."""
+    if result.approval is not None:
+        return Decision(
+            actions=[*acts, *result.actions],
+            approval=result.approval,
+            summary=result.summary,
+            clauses=result.clauses,
+        )
+    return Decision(
+        actions=[*acts, *result.actions],
+        summary=result.summary,
+        clauses=result.clauses,
+    )
+
 
 def decide(event, facts, reading):
     if event["kind"] == "schedule.packing_report":
@@ -614,18 +676,6 @@ def decide(event, facts, reading):
         notes = [_post("accounts", f"Ticket {ticket_id}: message held instructions to the software; ignored.",
                        f"{ticket_id}_instructions")]
 
-    merge = _merge_check(facts, reading, ticket_id, order_id)
-    if merge is not None:
-        return merge
-
-    missing = _missing_fact(reading)
-    if missing:
-        question, rule = missing
-        return Decision(
-            actions=[*notes, _reply(ticket_id, question), _status(ticket_id, "pending")],
-            summary="asked for a missing detail", clauses=[rule, "R10"],
-        )
-
     intent = reading.intent or "other"
     spoiled = bool(reading.claims.spoiled)
     photo = bool(reading.claims.photo_provided)
@@ -633,32 +683,45 @@ def decide(event, facts, reading):
     faulty = bool(reading.claims.damaged_on_arrival or reading.claims.wrong_item
                   or reading.claims.missing_parts)
     change_path = intent in ("skip", "pause", "cancel", "change_address", "swap_meal")
+    spoils_in_first = spoiled or faulty or has_items
+
+    # R8: a second complaint about the same box is merged into the first and acted ONCE —
+    # the complaint on this ticket is the one remedy, whether or not it is the second report.
+    merge_action = _merge_check(facts, reading, ticket_id, order_id) if spoils_in_first else None
+
+    missing = _missing_fact(reading)
+    if missing:
+        question, rule = missing
+        acts = list(notes)
+        if merge_action is not None:
+            acts.append(merge_action)
+        return Decision(
+            actions=[*acts, _reply(ticket_id, question), _status(ticket_id, "pending")],
+            summary="asked for a missing detail", clauses=[rule, "R10"],
+        )
 
     # Step 2.1: R5 gate before any refund or change
     if customer.startswith(OFFICE) and (faulty or spoiled or change_path):
+        if merge_action is not None:
+            notes = [*notes, merge_action]
         return _office_gate(ticket_id, order_id, intent, notes)
 
-    # Step 3.2a: spoiled with no photo -> ask, no money
-    if spoiled and not photo:
-        return Decision(
-            actions=[*notes,
-                     _reply(ticket_id, "Could you send a photo of the spoiled item? We can't issue store credit without one (R3)."),
-                     _status(ticket_id, "pending")],
-            summary="asked for a photo", clauses=["R3", "R10"],
-        )
+    # Spoiled complaints run through the one remedy path (photo gate inside), merge first.
+    if spoils_in_first:
+        return _remedy(ticket_id, order_id, reading, order, payments, notes,
+                       customer, spoils_in_first, merge_action)
 
     needs_week = intent in ("skip", "pause", "swap_meal", "change_address")
     target = _target_week(facts, created_at) if needs_week else None
 
-    if not change_path and (faulty or (has_items and not spoiled)) and has_items:
-        if spoiled and photo:
-            return _spoiled_credit(ticket_id, order_id, reading, order, payments, notes)
-        return _missing_refund(ticket_id, order_id, reading, order, payments, notes)
-
     if intent == "swap_meal":
+        if merge_action is not None:
+            notes = [*notes, merge_action]
         return _swap(ticket_id, reading, sub, order, facts, notes, target)
 
     if change_path:
+        if merge_action is not None:
+            notes = [*notes, merge_action]
         return _change(ticket_id, order_id, reading, sub, facts, notes, target, intent, created_at)
 
     return Decision(
@@ -669,30 +732,14 @@ def decide(event, facts, reading):
     )
 
 
-def _packing_report(event, facts):
-    tz = facts.get("tz") or TZ
-    now = moment(event.get("virtual_now") or "2026-01-05T09:00:00+00:00", tz)
-    # last week relative to the scheduled moment, using helpers only
-    last = week_of(now, later=-1)
-    summary = (f"Packing report for {last}: skips, pauses and swaps per delivery day "
-               f"(Tuesday, Thursday, Saturday — R1).")
-    return Decision(
-        actions=[Action(tool="kitchen_file_packing_report",
-                        args={"week": last, "summary": summary},
-                        key=["packing_report", last])],
-        summary=f"filed packing report {last}",
-        clauses=["R9", "R1"],
-    )
-
-
 def on_error(event, message):
     if event.get("kind") == "schedule.packing_report":
         return Decision(actions=[], summary=f"Could not file the packing report: {message}", clauses=["R9"])
     ticket_id = (event.get("payload") or {}).get("ticket_id", "")
     return Decision(
         actions=[
-            _status(ticket_id, "pending"),
             _reply(ticket_id, "Thanks for your patience — a colleague will pick this up shortly."),
+            _status(ticket_id, "pending"),
         ],
         summary=f"Handed to a person: {message}",
         clauses=[],
